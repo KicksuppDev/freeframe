@@ -212,10 +212,24 @@ pub fn install(update: &Update) -> Result<()> {
 
 /// Starts the (new) app again and exits this one.
 pub fn restart() -> ! {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = program_path() {
         let _ = std::process::Command::new(exe).spawn();
     }
     std::process::exit(0);
+}
+
+/// The program's path. After an update on Linux, the running program's file
+/// has been replaced and the kernel reports its old path with " (deleted)".
+fn program_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(strip_deleted(exe))
+}
+
+fn strip_deleted(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) => PathBuf::from(s),
+        None => exe,
+    }
 }
 
 #[cfg(test)]
@@ -251,6 +265,12 @@ mod tests {
     fn rejects_archive_without_app() {
         let data = tar_gz(&[("x/README.md", b"readme")]);
         assert!(extract("freeframe-9.9.9-linux-x86_64.tar.gz", &data).is_err());
+    }
+
+    #[test]
+    fn restart_uses_the_new_program_file() {
+        assert_eq!(strip_deleted(PathBuf::from("/opt/ff/freeframe (deleted)")), PathBuf::from("/opt/ff/freeframe"));
+        assert_eq!(strip_deleted(PathBuf::from("/opt/ff/freeframe")), PathBuf::from("/opt/ff/freeframe"));
     }
 
     #[test]
