@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Version tag, for example v0.1.0 (must match Cargo.toml)"
+        description: "Version, for example v0.1.0 or 0.1.0 (must match Cargo.toml)"
         required: true
 
 permissions:
@@ -31,13 +31,16 @@ jobs:
             platform: windows-x86_64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
       - name: Check the tag matches the version in Cargo.toml
         shell: bash
         run: |
+          # Accept "0.1.0" as well as "v0.1.0".
+          TAG="v${TAG#v}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           if [ "v$version" != "$TAG" ]; then
             echo "Tag $TAG does not match Cargo.toml version $version"; exit 1
@@ -76,6 +79,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - name: Normalise the tag
+        run: echo "TAG=v${TAG#v}" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
