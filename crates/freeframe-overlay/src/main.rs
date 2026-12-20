@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod capture;
+mod cursor;
 mod present;
 mod status;
 
@@ -102,6 +103,13 @@ struct Gfx {
     gpu: Gpu,
     presenter: present::Presenter,
     processor: Option<Processor>,
+    /// Desktop position and size of the overlay window.
+    origin: (i32, i32),
+    size: (u32, u32),
+    /// Where the picture is drawn in the overlay.
+    picture: (f32, f32, f32, f32),
+    cursor: Option<cursor::Mapper>,
+    window_id: u64,
 }
 
 struct App {
@@ -187,7 +195,18 @@ impl App {
         self.stats.target = self.target.title.clone();
         let size = window.inner_size();
         let presenter = present::Presenter::new(&gpu, surface, (size.width.max(1), size.height.max(1)), self.settings.vsync)?;
-        self.gfx = Some(Gfx { window, gpu, presenter, processor: None });
+        let window_id = native_window_id(&window);
+        self.gfx = Some(Gfx {
+            window,
+            gpu,
+            presenter,
+            processor: None,
+            origin: (mpos.x, mpos.y),
+            size: (msize.width, msize.height),
+            picture: (0.0, 0.0, 0.0, 0.0),
+            cursor: None,
+            window_id,
+        });
         Ok(())
     }
 
@@ -215,6 +234,31 @@ impl App {
             self.queue.clear();
             self.stats.input = in_size;
             self.stats.output = out_size;
+
+            let scaled = out_size != in_size;
+            // Without upscaling, put the picture exactly over the game window,
+            // so the real cursor and clicks already line up.
+            let anchor = if scaled {
+                None
+            } else {
+                let rect = capture::window_info(self.target.id).map(|t| t.rect).unwrap_or(self.target.rect);
+                Some(((rect.0 - gfx.origin.0) as f32, (rect.1 - gfx.origin.1) as f32))
+            };
+            gfx.picture = gfx.presenter.picture_rect(out_size, anchor);
+            if scaled && self.settings.scale_cursor {
+                if gfx.cursor.is_none() {
+                    match cursor::Mapper::new(self.target.id, gfx.window_id) {
+                        Ok(m) => gfx.cursor = Some(m),
+                        Err(e) => log::warn!("cursor scaling unavailable: {e:#}"),
+                    }
+                }
+                if let Some(m) = gfx.cursor.as_mut() {
+                    m.set_layout(cursor::Layout { overlay_origin: gfx.origin, overlay_size: gfx.size, picture: gfx.picture, game_size: in_size });
+                }
+            } else if gfx.cursor.take().is_some() {
+                // Back to plain click-through everywhere; the real cursor reappears.
+                let _ = gfx.window.set_cursor_hittest(false);
+            }
         }
         let processor = gfx.processor.as_mut().unwrap();
         // Frames still waiting from the previous capture would be overwritten; drop them.
@@ -239,7 +283,13 @@ impl App {
             }
             let s = self.queue.pop_front().unwrap();
             let view = processor.frame(s.index, s.count);
-            match gfx.presenter.present(&gfx.gpu, view, processor.out_size) {
+            let cursor = gfx.cursor.as_mut().and_then(|m| m.poll());
+            if let Some(c) = &cursor {
+                if let Some((w, h, rgba)) = &c.new_image {
+                    gfx.presenter.set_cursor_image(&gfx.gpu, *w, *h, rgba);
+                }
+            }
+            match gfx.presenter.present(&gfx.gpu, view, gfx.picture, cursor.map(|c| c.rect)) {
                 Ok(()) => self.stats.count_output(Instant::now()),
                 Err(e) => log::warn!("present failed: {e}"),
             }
@@ -296,5 +346,16 @@ impl ApplicationHandler for App {
         if let Some(g) = &self.gfx {
             let _ = &g.window;
         }
+    }
+}
+
+/// The platform's id for the overlay window (X11 window id or HWND).
+fn native_window_id(window: &Window) -> u64 {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Xlib(h)) => h.window as u64,
+        Ok(RawWindowHandle::Xcb(h)) => h.window.get() as u64,
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get() as u64,
+        _ => 0,
     }
 }

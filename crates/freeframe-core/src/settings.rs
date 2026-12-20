@@ -99,6 +99,9 @@ pub struct Settings {
     pub start_delay_secs: u32,
     /// Look for a newer version on GitHub when the app opens.
     pub check_updates: bool,
+    /// Hide the real cursor and draw it on the upscaled picture where it
+    /// really is over the game, so clicks land where you see them.
+    pub scale_cursor: bool,
 }
 
 impl Default for Settings {
@@ -115,6 +118,7 @@ impl Default for Settings {
             debug_flow: false,
             start_delay_secs: 3,
             check_updates: true,
+            scale_cursor: true,
         }
     }
 }

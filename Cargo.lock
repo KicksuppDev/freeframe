@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "freeframe"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "eframe",
@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "freeframe-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1139,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "freeframe-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1153,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "freeframe-overlay"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytemuck",

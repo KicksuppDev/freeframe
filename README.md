@@ -55,6 +55,14 @@ Linux note: the overlay is an X11 window so that it can stay above the game
 and let clicks through. Keep the game windowed; KDE puts a *fullscreen* game
 above every other window.
 
+**The mouse while upscaling:** clicks go to the real game window, which keeps
+its smaller size. With "Line up the mouse with the upscaled picture" on (the
+default, Linux for now), FreeFrame hides the real cursor and draws it on the
+upscaled picture where it really is over the game, so what you click is what
+you see. Clicks outside the game window's area are ignored rather than
+landing on your desktop. With upscaling off (frame generation only), the
+picture sits exactly over the game window, so nothing needs remapping.
+
 ## Updating
 
 The settings app checks GitHub for a newer release when it opens (you can

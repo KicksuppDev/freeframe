@@ -307,6 +307,9 @@ impl eframe::App for App {
                             ui.add(egui::Slider::new(&mut self.settings.scale_factor, 1.0..=4.0).step_by(0.25).text("× size"));
                         }
                     }
+                    if self.settings.scaling != ScalingMode::Off && cfg!(target_os = "linux") {
+                        ui.checkbox(&mut self.settings.scale_cursor, "Line up the mouse with the upscaled picture");
+                    }
                     if matches!(self.settings.scaling, ScalingMode::Fsr1 | ScalingMode::Bilinear) {
                         ui.add(egui::Slider::new(&mut self.settings.sharpness, 0.0..=1.0).text("Sharpness"));
                     }
