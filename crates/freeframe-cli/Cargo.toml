@@ -1,0 +1,17 @@
+[package]
+name = "freeframe-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command line tool to try FreeFrame's upscaling and frame generation on image files"
+
+[[bin]]
+name = "freeframe-cli"
+path = "src/main.rs"
+
+[dependencies]
+freeframe-core = { path = "../freeframe-core" }
+wgpu.workspace = true
+anyhow.workspace = true
+image.workspace = true
+clap.workspace = true

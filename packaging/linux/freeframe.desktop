@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=FreeFrame
+Comment=Upscaling and frame generation for windowed games
+Exec=freeframe
+Icon=video-display
+Categories=Game;Utility;

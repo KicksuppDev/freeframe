@@ -1,0 +1,575 @@
+//! FreeFrame core: GPU upscaling and frame generation on captured frames.
+//!
+//! The pipeline for every captured frame is:
+//! 1. upload the frame into [`Processor::input`],
+//! 2. upscale it (FSR 1 EASU, bilinear or nearest) and optionally sharpen (RCAS),
+//! 3. build a luma pyramid and estimate motion against the previous frame in
+//!    both directions (hierarchical block matching),
+//! 4. synthesise `multiplier - 1` in-between frames with motion-compensated
+//!    interpolation.
+//!
+//! The caller then presents [`Processor::frame`] `0..count` in order.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+pub mod settings;
+
+use anyhow::{anyhow, Result};
+use bytemuck::{Pod, Zeroable};
+pub use settings::{FlowQuality, FrameGenMode, ScalingMode, Settings};
+use wgpu::util::DeviceExt;
+
+/// A wgpu device and queue. The overlay builds one that can present to a
+/// window; tools and tests can build a headless one.
+pub struct Gpu {
+    pub instance: wgpu::Instance,
+    pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+}
+
+impl Gpu {
+    pub fn headless() -> Result<Gpu> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| anyhow!("no GPU adapter found: {e}"))?;
+        Self::from_adapter(instance, adapter)
+    }
+
+    pub fn from_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Gpu> {
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("freeframe"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))?;
+        Ok(Gpu { instance, adapter, device, queue })
+    }
+
+    pub fn adapter_name(&self) -> String {
+        let i = self.adapter.get_info();
+        format!("{} ({:?})", i.name, i.backend)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers for building compute pipelines.
+
+#[derive(Clone, Copy)]
+enum Slot {
+    Tex { filterable: bool },
+    Storage(wgpu::TextureFormat),
+    Uniform,
+    Sampler,
+}
+
+struct Kernel {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+}
+
+impl Kernel {
+    fn new(device: &wgpu::Device, name: &str, src: &str, entry: &str, slots: &[Slot]) -> Kernel {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(name),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        let entries: Vec<_> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| wgpu::BindGroupLayoutEntry {
+                binding: i as u32,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: match *s {
+                    Slot::Tex { filterable } => wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    Slot::Storage(format) => wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    Slot::Uniform => wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    Slot::Sampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                },
+                count: None,
+            })
+            .collect();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(name),
+            entries: &entries,
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(name),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(name),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Kernel { pipeline, layout }
+    }
+
+    fn bind(&self, device: &wgpu::Device, res: &[wgpu::BindingResource]) -> wgpu::BindGroup {
+        let entries: Vec<_> = res
+            .iter()
+            .enumerate()
+            .map(|(i, r)| wgpu::BindGroupEntry { binding: i as u32, resource: r.clone() })
+            .collect();
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.layout,
+            entries: &entries,
+        })
+    }
+}
+
+/// One recorded dispatch: kernel index, bind group and workgroup counts.
+struct Pass {
+    kernel: usize,
+    bind: wgpu::BindGroup,
+    groups: (u32, u32),
+}
+
+fn groups(w: u32, h: u32) -> (u32, u32) {
+    (w.div_ceil(8), h.div_ceil(8))
+}
+
+fn tex(device: &wgpu::Device, label: &str, size: (u32, u32), format: wgpu::TextureFormat) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+trait AsBinding {
+    fn as_binding(&self) -> wgpu::BindingResource<'_>;
+}
+
+impl AsBinding for wgpu::TextureView {
+    fn as_binding(&self) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::TextureView(self)
+    }
+}
+
+fn view(t: &wgpu::Texture) -> wgpu::TextureView {
+    t.create_view(&Default::default())
+}
+
+fn uniform<T: Pod>(device: &wgpu::Device, v: &T) -> wgpu::Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::bytes_of(v),
+        usage: wgpu::BufferUsages::UNIFORM,
+    })
+}
+
+// Uniform layouts; must match the WGSL structs.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EasuParams { in_size: [f32; 2], out_size: [f32; 2] }
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RcasParams { size: [f32; 2], sharpness: f32, denoise: f32 }
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SimpleParams { in_size: [f32; 2], out_size: [f32; 2], mode: u32, pad: [u32; 3] }
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SizeParams { src: [u32; 2], dst: [u32; 2] }
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FlowParams {
+    level_size: [i32; 2],
+    grid_size: [i32; 2],
+    parent_grid: [i32; 2],
+    coarse: u32,
+    radius: i32,
+    lambda: f32,
+    refine_steps: u32,
+    pad: [u32; 2],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MedianParams { level: [i32; 2], grid: [i32; 2] }
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct InterpParams {
+    out_size: [f32; 2],
+    level_size: [f32; 2],
+    grid_size: [f32; 2],
+    t: f32,
+    sigma: f32,
+    debug: u32,
+    pad: [u32; 3],
+}
+
+const BLOCK: u32 = 4;
+const K_EASU: usize = 0;
+const K_RCAS: usize = 1;
+const K_SIMPLE: usize = 2;
+const K_LUMA: usize = 3;
+const K_DOWN: usize = 4;
+const K_FLOW: usize = 5;
+const K_MEDIAN: usize = 6;
+const K_INTERP: usize = 7;
+
+/// Everything needed to turn captured frames into displayed frames.
+/// Rebuild it when the settings, the input size or the output size change.
+pub struct Processor {
+    kernels: Vec<Kernel>,
+    pub in_size: (u32, u32),
+    pub out_size: (u32, u32),
+    input: wgpu::Texture,
+    real: [wgpu::Texture; 2],
+    interp: Vec<wgpu::Texture>,
+    real_views: [wgpu::TextureView; 2],
+    interp_views: Vec<wgpu::TextureView>,
+    /// Passes for the real frame, indexed by ring slot.
+    upscale_passes: [Vec<Pass>; 2],
+    /// Passes that need the previous frame, indexed by ring slot.
+    gen_passes: [Vec<Pass>; 2],
+    slot: usize,
+    have_prev: bool,
+    multiplier: u32,
+}
+
+impl Processor {
+    pub fn new(gpu: &Gpu, settings: &Settings, in_size: (u32, u32), out_size: (u32, u32), input_format: wgpu::TextureFormat) -> Processor {
+        let d = &gpu.device;
+        use wgpu::TextureFormat as F;
+        let tf = Slot::Tex { filterable: true };
+        let tu = Slot::Tex { filterable: false };
+        let kernels = vec![
+            Kernel::new(d, "easu", include_str!("shaders/easu.wgsl"), "main", &[tu, Slot::Storage(F::Rgba8Unorm), Slot::Uniform]),
+            Kernel::new(d, "rcas", include_str!("shaders/rcas.wgsl"), "main", &[tu, Slot::Storage(F::Rgba8Unorm), Slot::Uniform]),
+            Kernel::new(d, "simple", include_str!("shaders/simple.wgsl"), "main", &[tf, Slot::Storage(F::Rgba8Unorm), Slot::Uniform, Slot::Sampler]),
+            Kernel::new(d, "luma", include_str!("shaders/luma.wgsl"), "from_color", &[tu, Slot::Storage(F::R32Float), Slot::Uniform]),
+            Kernel::new(d, "down", include_str!("shaders/down.wgsl"), "main", &[tu, Slot::Storage(F::R32Float), Slot::Uniform]),
+            Kernel::new(d, "flow", include_str!("shaders/flow.wgsl"), "search", &[tu, tu, tu, Slot::Storage(F::Rgba16Float), Slot::Uniform]),
+            Kernel::new(d, "propagate", include_str!("shaders/median.wgsl"), "main", &[tu, tu, tu, Slot::Storage(F::Rgba16Float), Slot::Uniform]),
+            Kernel::new(d, "interp", include_str!("shaders/interp.wgsl"), "main", &[tf, tf, tf, tf, Slot::Storage(F::Rgba8Unorm), Slot::Uniform, Slot::Sampler]),
+        ];
+        let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+
+        let input = d.create_texture(&wgpu::TextureDescriptor {
+            label: Some("input"),
+            size: wgpu::Extent3d { width: in_size.0, height: in_size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: input_format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let input_view = view(&input);
+        let real = [tex(d, "real0", out_size, F::Rgba8Unorm), tex(d, "real1", out_size, F::Rgba8Unorm)];
+        let real_views = [view(&real[0]), view(&real[1])];
+        let stage = tex(d, "stage", out_size, F::Rgba8Unorm);
+        let stage_view = view(&stage);
+
+        let multiplier = settings.frame_gen.multiplier();
+        let interp: Vec<_> = (1..multiplier).map(|i| tex(d, &format!("interp{i}"), out_size, F::Rgba8Unorm)).collect();
+        let interp_views: Vec<_> = interp.iter().map(view).collect();
+
+        // --- Upscaling -----------------------------------------------------
+        let sharpen = settings.sharpness > 0.001 && matches!(settings.scaling, ScalingMode::Fsr1 | ScalingMode::Bilinear);
+        let easu_u = uniform(d, &EasuParams { in_size: [in_size.0 as f32, in_size.1 as f32], out_size: [out_size.0 as f32, out_size.1 as f32] });
+        let simple_u = uniform(d, &SimpleParams {
+            in_size: [in_size.0 as f32, in_size.1 as f32],
+            out_size: [out_size.0 as f32, out_size.1 as f32],
+            mode: if settings.scaling == ScalingMode::Bilinear { 1 } else { 0 },
+            pad: [0; 3],
+        });
+        let rcas_u = uniform(d, &RcasParams { size: [out_size.0 as f32, out_size.1 as f32], sharpness: settings.rcas_constant(), denoise: 1.0 });
+        let og = groups(out_size.0, out_size.1);
+        let upscale_passes = [0, 1].map(|s| {
+            let target = if sharpen { &stage_view } else { &real_views[s] };
+            let mut v = Vec::new();
+            if settings.scaling == ScalingMode::Fsr1 && out_size != in_size {
+                v.push(Pass {
+                    kernel: K_EASU,
+                    bind: kernels[K_EASU].bind(d, &[input_view.as_binding(), target.as_binding(), easu_u.as_entire_binding()]),
+                    groups: og,
+                });
+            } else {
+                v.push(Pass {
+                    kernel: K_SIMPLE,
+                    bind: kernels[K_SIMPLE].bind(d, &[input_view.as_binding(), target.as_binding(), simple_u.as_entire_binding(), wgpu::BindingResource::Sampler(&sampler)]),
+                    groups: og,
+                });
+            }
+            if sharpen {
+                v.push(Pass {
+                    kernel: K_RCAS,
+                    bind: kernels[K_RCAS].bind(d, &[stage_view.as_binding(), real_views[s].as_binding(), rcas_u.as_entire_binding()]),
+                    groups: og,
+                });
+            }
+            v
+        });
+
+        // --- Motion estimation and interpolation ----------------------------
+        let mut gen_passes: [Vec<Pass>; 2] = [Vec::new(), Vec::new()];
+        if multiplier > 1 {
+            let fine = match settings.flow_quality {
+                FlowQuality::Quality => 0,
+                FlowQuality::Balanced => 1,
+                FlowQuality::Performance => 1,
+            };
+            // Pyramid sizes: level 0 is half the input resolution.
+            let mut sizes = vec![(in_size.0.div_ceil(2).max(1), in_size.1.div_ceil(2).max(1))];
+            while sizes.len() < 7 && sizes.last().unwrap().0 > 96 && sizes.last().unwrap().1 > 48 {
+                let (w, h) = *sizes.last().unwrap();
+                sizes.push((w.div_ceil(2), h.div_ceil(2)));
+            }
+            let fine = fine.min(sizes.len() - 1);
+            let coarsest = sizes.len() - 1;
+            let pyr: Vec<Vec<wgpu::TextureView>> = (0..2)
+                .map(|r| sizes.iter().enumerate().map(|(l, &s)| view(&tex(d, &format!("pyr{r}_{l}"), s, F::R32Float))).collect())
+                .collect();
+            let grid = |l: usize| (sizes[l].0.div_ceil(BLOCK), sizes[l].1.div_ceil(BLOCK));
+            // [direction][level] -> (search output, median output)
+            let flows: Vec<Vec<(wgpu::TextureView, wgpu::TextureView)>> = (0..2)
+                .map(|dir| {
+                    (0..sizes.len())
+                        .map(|l| (view(&tex(d, &format!("flow{dir}_{l}a"), grid(l), F::Rgba16Float)), view(&tex(d, &format!("flow{dir}_{l}b"), grid(l), F::Rgba16Float))))
+                        .collect()
+                })
+                .collect();
+            let dummy = view(&tex(d, "dummy", (1, 1), F::Rgba16Float));
+
+            let luma_u = uniform(d, &SizeParams { src: [in_size.0, in_size.1], dst: [sizes[0].0, sizes[0].1] });
+            let down_u: Vec<_> = (1..sizes.len()).map(|l| uniform(d, &SizeParams { src: [sizes[l - 1].0, sizes[l - 1].1], dst: [sizes[l].0, sizes[l].1] })).collect();
+            let flow_u: Vec<_> = (0..sizes.len())
+                .map(|l| {
+                    let g = grid(l);
+                    let pg = if l < coarsest { grid(l + 1) } else { (1, 1) };
+                    uniform(d, &FlowParams {
+                        level_size: [sizes[l].0 as i32, sizes[l].1 as i32],
+                        grid_size: [g.0 as i32, g.1 as i32],
+                        parent_grid: [pg.0 as i32, pg.1 as i32],
+                        coarse: (l == coarsest) as u32,
+                        radius: 6,
+                        lambda: 0.004,
+                        refine_steps: if settings.flow_quality == FlowQuality::Performance { 1 } else { 3 },
+                        pad: [0; 2],
+                    })
+                })
+                .collect();
+            let med_u: Vec<_> = (0..sizes.len()).map(|l| uniform(d, &MedianParams { level: [sizes[l].0 as i32, sizes[l].1 as i32], grid: [grid(l).0 as i32, grid(l).1 as i32] })).collect();
+            let gf = grid(fine);
+            let interp_u: Vec<_> = (1..multiplier)
+                .map(|i| uniform(d, &InterpParams {
+                    out_size: [out_size.0 as f32, out_size.1 as f32],
+                    level_size: [sizes[fine].0 as f32, sizes[fine].1 as f32],
+                    grid_size: [gf.0 as f32, gf.1 as f32],
+                    t: i as f32 / multiplier as f32,
+                    sigma: 2.0 * (out_size.0 as f32 / sizes[fine].0 as f32),
+                    debug: settings.debug_flow as u32,
+                    pad: [0; 3],
+                }))
+                .collect();
+
+            for s in 0..2 {
+                let prev = 1 - s;
+                let mut v = Vec::new();
+                // Pyramid of the new frame (slot s).
+                v.push(Pass {
+                    kernel: K_LUMA,
+                    bind: kernels[K_LUMA].bind(d, &[input_view.as_binding(), pyr[s][0].as_binding(), luma_u.as_entire_binding()]),
+                    groups: groups(sizes[0].0, sizes[0].1),
+                });
+                for l in 1..sizes.len() {
+                    v.push(Pass {
+                        kernel: K_DOWN,
+                        bind: kernels[K_DOWN].bind(d, &[pyr[s][l - 1].as_binding(), pyr[s][l].as_binding(), down_u[l - 1].as_entire_binding()]),
+                        groups: groups(sizes[l].0, sizes[l].1),
+                    });
+                }
+                // Flow in both directions, coarse to fine.
+                for dir in 0..2 {
+                    let (a, b) = if dir == 0 { (prev, s) } else { (s, prev) };
+                    for l in (fine..=coarsest).rev() {
+                        let parent = if l == coarsest { &dummy } else { &flows[dir][l + 1].1 };
+                        let g = grid(l);
+                        v.push(Pass {
+                            kernel: K_FLOW,
+                            bind: kernels[K_FLOW].bind(d, &[pyr[a][l].as_binding(), pyr[b][l].as_binding(), parent.as_binding(), flows[dir][l].0.as_binding(), flow_u[l].as_entire_binding()]),
+                            groups: groups(g.0, g.1),
+                        });
+                        v.push(Pass {
+                            kernel: K_MEDIAN,
+                            bind: kernels[K_MEDIAN].bind(d, &[pyr[a][l].as_binding(), pyr[b][l].as_binding(), flows[dir][l].0.as_binding(), flows[dir][l].1.as_binding(), med_u[l].as_entire_binding()]),
+                            groups: groups(g.0, g.1),
+                        });
+                    }
+                }
+                // In-between frames from the upscaled previous and current frames.
+                for (i, u) in interp_u.iter().enumerate() {
+                    v.push(Pass {
+                        kernel: K_INTERP,
+                        bind: kernels[K_INTERP].bind(d, &[
+                            real_views[prev].as_binding(),
+                            real_views[s].as_binding(),
+                            flows[0][fine].1.as_binding(),
+                            flows[1][fine].1.as_binding(),
+                            interp_views[i].as_binding(),
+                            u.as_entire_binding(),
+                            wgpu::BindingResource::Sampler(&sampler),
+                        ]),
+                        groups: og,
+                    });
+                }
+                gen_passes[s] = v;
+            }
+        }
+
+        Processor {
+            kernels,
+            in_size,
+            out_size,
+            input,
+            real,
+            interp,
+            real_views,
+            interp_views,
+            upscale_passes,
+            gen_passes,
+            slot: 1,
+            have_prev: false,
+            multiplier,
+        }
+    }
+
+    /// The texture to copy each captured frame into before [`Processor::process`].
+    pub fn input(&self) -> &wgpu::Texture {
+        &self.input
+    }
+
+    /// Upload a tightly or loosely packed 4-bytes-per-pixel frame.
+    pub fn upload(&self, queue: &wgpu::Queue, data: &[u8], bytes_per_row: u32) {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &self.input, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(self.in_size.1) },
+            wgpu::Extent3d { width: self.in_size.0, height: self.in_size.1, depth_or_array_layers: 1 },
+        );
+    }
+
+    /// Records the work for the frame currently in [`Processor::input`].
+    /// Returns how many frames are now ready to show, in order, via [`Processor::frame`].
+    pub fn process(&mut self, encoder: &mut wgpu::CommandEncoder) -> u32 {
+        self.slot = 1 - self.slot;
+        let s = self.slot;
+        let mut passes: Vec<&Pass> = self.upscale_passes[s].iter().collect();
+        let generate = self.multiplier > 1;
+        if generate {
+            // The pyramid must be built even for the first frame, so the next
+            // frame has something to compare against.
+            let gp = &self.gen_passes[s];
+            if self.have_prev {
+                passes.extend(gp.iter());
+            } else {
+                passes.extend(gp.iter().filter(|p| p.kernel == K_LUMA || p.kernel == K_DOWN));
+            }
+        }
+        {
+            let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("freeframe"), timestamp_writes: None });
+            for p in passes {
+                cp.set_pipeline(&self.kernels[p.kernel].pipeline);
+                cp.set_bind_group(0, &p.bind, &[]);
+                cp.dispatch_workgroups(p.groups.0, p.groups.1, 1);
+            }
+        }
+        let count = if generate && self.have_prev { self.multiplier } else { 1 };
+        self.have_prev = true;
+        count
+    }
+
+    /// Frame `i` of the last [`Processor::process`] call: generated frames first,
+    /// then the real (upscaled) frame last.
+    pub fn frame(&self, i: u32, count: u32) -> &wgpu::TextureView {
+        if i + 1 >= count {
+            &self.real_views[self.slot]
+        } else {
+            &self.interp_views[i as usize]
+        }
+    }
+
+    pub fn frame_texture(&self, i: u32, count: u32) -> &wgpu::Texture {
+        if i + 1 >= count {
+            &self.real[self.slot]
+        } else {
+            &self.interp[i as usize]
+        }
+    }
+
+    /// Forget the previous frame (for example after a scene cut or a resize).
+    pub fn reset_history(&mut self) {
+        self.have_prev = false;
+    }
+}
+
+/// Reads an rgba8 texture back to the CPU (for tools and tests).
+pub fn read_rgba(gpu: &Gpu, texture: &wgpu::Texture) -> Vec<u8> {
+    let (w, h) = (texture.width(), texture.height());
+    let row = (w * 4).div_ceil(256) * 256;
+    let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: (row * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    gpu.queue.submit(Some(enc.finish()));
+    let slice = buf.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    let data = slice.get_mapped_range().expect("map readback buffer");
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let start = (y * row) as usize;
+        out.extend_from_slice(&data[start..start + (w * 4) as usize]);
+    }
+    drop(data);
+    buf.unmap();
+    out
+}

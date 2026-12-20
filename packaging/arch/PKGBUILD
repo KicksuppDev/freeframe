@@ -1,0 +1,25 @@
+# Builds FreeFrame from the source folder this PKGBUILD sits in.
+pkgname=freeframe
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Free, open source upscaling and frame generation for windowed games"
+arch=('x86_64')
+license=('GPL-3.0-or-later')
+depends=('vulkan-icd-loader' 'libx11' 'libxcb' 'libxkbcommon' 'gcc-libs' 'glibc')
+makedepends=('rust')
+options=('!lto')
+
+build() {
+  cd "$startdir/../.."
+  cargo build --release --locked --target-dir "$srcdir/target"
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 "$srcdir/target/release/freeframe" "$pkgdir/usr/bin/freeframe"
+  install -Dm755 "$srcdir/target/release/freeframe-overlay" "$pkgdir/usr/bin/freeframe-overlay"
+  install -Dm755 "$srcdir/target/release/freeframe-cli" "$pkgdir/usr/bin/freeframe-cli"
+  install -Dm644 packaging/linux/freeframe.desktop "$pkgdir/usr/share/applications/freeframe.desktop"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 THIRD_PARTY_LICENSES.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_LICENSES.md"
+}

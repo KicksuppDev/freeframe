@@ -1,0 +1,30 @@
+[package]
+name = "freeframe-overlay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Captures a game window and shows it upscaled, with generated frames, in a click-through overlay"
+
+[[bin]]
+name = "freeframe-overlay"
+path = "src/main.rs"
+
+[dependencies]
+freeframe-core = { path = "../freeframe-core" }
+wgpu.workspace = true
+anyhow.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+clap.workspace = true
+log.workspace = true
+env_logger.workspace = true
+winit = "0.30"
+serde.workspace = true
+toml.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.14", features = ["shm", "damage", "xfixes"] }
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-capture = "2"

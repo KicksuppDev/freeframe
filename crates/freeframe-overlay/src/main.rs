@@ -1,0 +1,300 @@
+//! FreeFrame overlay: captures one game window and shows it upscaled, with
+//! generated frames, in a borderless click-through window on the same screen.
+//!
+//! The settings app starts and stops this process. It can also be run by
+//! hand: `freeframe-overlay --active` grabs whatever window is focused after
+//! the start delay.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+mod capture;
+mod present;
+mod status;
+
+use anyhow::{Context, Result};
+use capture::{CapturedFrame, Shared, Target};
+use clap::Parser;
+use freeframe_core::{Gpu, Processor, Settings};
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Args {
+    /// Print the windows that can be captured (id, tab, title) and exit.
+    #[arg(long)]
+    list: bool,
+    /// Capture this window (X11 window id or Windows HWND, decimal).
+    #[arg(long)]
+    window: Option<u64>,
+    /// Seconds to wait before grabbing the focused window (default: from settings).
+    #[arg(long)]
+    delay: Option<u32>,
+}
+
+fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let args = Args::parse();
+    if args.list {
+        for t in capture::list_windows()? {
+            println!("{}\t{}", t.id, t.title.replace(['\t', '\n'], " "));
+        }
+        return Ok(());
+    }
+    let settings = Settings::load();
+    let result = run(args, settings);
+    if let Err(e) = &result {
+        status::write_error(&format!("{e:#}"));
+    }
+    result
+}
+
+fn run(args: Args, settings: Settings) -> Result<()> {
+    let target = match args.window {
+        Some(id) => capture::window_info(id)?,
+        None => {
+            let delay = args.delay.unwrap_or(settings.start_delay_secs);
+            status::write_waiting(delay);
+            std::thread::sleep(Duration::from_secs(delay as u64));
+            capture::active_window()?
+        }
+    };
+    log::info!("capturing \"{}\" at {:?}", target.title, target.rect);
+
+    let shared = Shared::new();
+    capture::start(&target, shared.clone())?;
+
+    #[cfg(target_os = "linux")]
+    let event_loop = {
+        // Use X11 (XWayland on Wayland desktops): it lets the overlay stay
+        // above the game and pass clicks through to it.
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        EventLoop::builder().with_x11().build()?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let event_loop = EventLoop::new()?;
+
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = App::new(settings, target, shared);
+    event_loop.run_app(&mut app)?;
+    if let Some(e) = app.fatal.take() {
+        return Err(e);
+    }
+    status::write_stopped();
+    Ok(())
+}
+
+struct Scheduled {
+    /// Index into the processor's frames for this capture.
+    index: u32,
+    count: u32,
+    at: Instant,
+}
+
+struct Gfx {
+    window: Arc<Window>,
+    gpu: Gpu,
+    presenter: present::Presenter,
+    processor: Option<Processor>,
+}
+
+struct App {
+    settings: Settings,
+    target: Target,
+    shared: Arc<Shared>,
+    gfx: Option<Gfx>,
+    fatal: Option<anyhow::Error>,
+    queue: VecDeque<Scheduled>,
+    last_capture: Option<Instant>,
+    /// Smoothed time between captured frames.
+    interval: Duration,
+    stats: status::Stats,
+}
+
+impl App {
+    fn new(settings: Settings, target: Target, shared: Arc<Shared>) -> App {
+        App {
+            settings,
+            target,
+            shared,
+            gfx: None,
+            fatal: None,
+            queue: VecDeque::new(),
+            last_capture: None,
+            interval: Duration::from_millis(33),
+            stats: status::Stats::default(),
+        }
+    }
+
+    fn create(&mut self, el: &ActiveEventLoop) -> Result<()> {
+        // Cover the monitor the game is on.
+        let (tx, ty, tw, th) = self.target.rect;
+        let center = (tx + tw as i32 / 2, ty + th as i32 / 2);
+        let monitor = el
+            .available_monitors()
+            .find(|m| {
+                let p = m.position();
+                let s = m.size();
+                center.0 >= p.x && center.1 >= p.y && center.0 < p.x + s.width as i32 && center.1 < p.y + s.height as i32
+            })
+            .or_else(|| el.primary_monitor())
+            .or_else(|| el.available_monitors().next())
+            .context("no monitor found")?;
+        let (mpos, msize) = (monitor.position(), monitor.size());
+
+        let mut attrs = WindowAttributes::default()
+            .with_title("FreeFrame")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_active(false)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_position(PhysicalPosition::new(mpos.x, mpos.y))
+            .with_inner_size(PhysicalSize::new(msize.width, msize.height));
+        #[cfg(target_os = "linux")]
+        {
+            // Unmanaged window: the window manager won't move it or put the
+            // game above it when the game gets focus.
+            use winit::platform::x11::WindowAttributesExtX11;
+            attrs = attrs.with_override_redirect(true);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(Some(monitor.clone()))));
+        }
+        let window = Arc::new(el.create_window(attrs)?);
+        if let Err(e) = window.set_cursor_hittest(false) {
+            log::warn!("could not make the overlay click-through: {e}");
+        }
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let surface = instance.create_surface(window.clone())?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| anyhow::anyhow!("no GPU can draw to this window: {e}"))?;
+        let gpu = Gpu::from_adapter(instance, adapter)?;
+        log::info!("GPU: {}", gpu.adapter_name());
+        self.stats.gpu = gpu.adapter_name();
+        self.stats.target = self.target.title.clone();
+        let size = window.inner_size();
+        let presenter = present::Presenter::new(&gpu, surface, (size.width.max(1), size.height.max(1)), self.settings.vsync)?;
+        self.gfx = Some(Gfx { window, gpu, presenter, processor: None });
+        Ok(())
+    }
+
+    fn on_frame(&mut self, frame: CapturedFrame) {
+        let now = Instant::now();
+        if let Some(prev) = self.last_capture {
+            let dt = now - prev;
+            // Ignore long pauses (menus, loading) when smoothing.
+            if dt < Duration::from_millis(200) {
+                self.interval = self.interval.mul_f32(0.9) + dt.mul_f32(0.1);
+            }
+        }
+        self.last_capture = Some(now);
+        self.stats.count_capture(now);
+
+        let Some(gfx) = self.gfx.as_mut() else { return };
+        let in_size = (frame.width, frame.height);
+        let screen = gfx.presenter.size();
+        let out_size = self.settings.output_size(in_size, screen);
+        let out_size = (out_size.0.min(screen.0), out_size.1.min(screen.1));
+        let rebuild = gfx.processor.as_ref().map(|p| p.in_size != in_size || p.out_size != out_size).unwrap_or(true);
+        if rebuild {
+            log::info!("{}x{} -> {}x{}", in_size.0, in_size.1, out_size.0, out_size.1);
+            gfx.processor = Some(Processor::new(&gfx.gpu, &self.settings, in_size, out_size, wgpu::TextureFormat::Bgra8Unorm));
+            self.queue.clear();
+            self.stats.input = in_size;
+            self.stats.output = out_size;
+        }
+        let processor = gfx.processor.as_mut().unwrap();
+        // Frames still waiting from the previous capture would be overwritten; drop them.
+        self.queue.clear();
+        processor.upload(&gfx.gpu.queue, &frame.data, frame.stride);
+        let mut enc = gfx.gpu.device.create_command_encoder(&Default::default());
+        let count = processor.process(&mut enc);
+        gfx.gpu.queue.submit(Some(enc.finish()));
+        // Spread the frames evenly over one capture interval.
+        let step = self.interval / count;
+        for i in 0..count {
+            self.queue.push_back(Scheduled { index: i, count, at: now + step * i });
+        }
+    }
+
+    fn present_due(&mut self) {
+        let Some(gfx) = self.gfx.as_mut() else { return };
+        let Some(processor) = gfx.processor.as_ref() else { return };
+        while let Some(s) = self.queue.front() {
+            if s.at > Instant::now() {
+                break;
+            }
+            let s = self.queue.pop_front().unwrap();
+            let view = processor.frame(s.index, s.count);
+            match gfx.presenter.present(&gfx.gpu, view, processor.out_size) {
+                Ok(()) => self.stats.count_output(Instant::now()),
+                Err(e) => log::warn!("present failed: {e}"),
+            }
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.gfx.is_none() {
+            if let Err(e) = self.create(el) {
+                self.fatal = Some(e);
+                el.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(g) = self.gfx.as_mut() {
+                    g.presenter.resize(&g.gpu, (size.width.max(1), size.height.max(1)));
+                    g.processor = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            if let Some(e) = self.shared.error.lock().unwrap().take() {
+                self.fatal = Some(anyhow::anyhow!(e));
+            }
+            el.exit();
+            return;
+        }
+        if let Some(frame) = self.shared.take() {
+            self.on_frame(frame);
+        }
+        self.present_due();
+        self.stats.maybe_write(&self.settings);
+        // Sleep until the next scheduled frame, but keep checking for captures.
+        let wait = self
+            .queue
+            .front()
+            .map(|s| s.at.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_millis(1))
+            .min(Duration::from_millis(1));
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+        if let Some(g) = &self.gfx {
+            let _ = &g.window;
+        }
+    }
+}

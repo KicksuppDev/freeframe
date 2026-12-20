@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/freeframe-core", "crates/freeframe-cli", "crates/freeframe-overlay", "crates/freeframe-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = ""
+
+[workspace.dependencies]
+wgpu = "31"
+pollster = "1"
+bytemuck = { version = "1", features = ["derive"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+lto = "thin"
