@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod update;
+
 use eframe::egui;
+use std::sync::{Arc, Mutex};
 use freeframe_core::{FlowQuality, FrameGenMode, ScalingMode, Settings};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -46,6 +49,18 @@ struct App {
     /// None = the focused window after the start delay.
     chosen: Option<u64>,
     error: Option<String>,
+    update: Arc<Mutex<UpdateState>>,
+}
+
+#[derive(Clone)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(update::Update),
+    Installing,
+    Installed(String),
+    Failed(String),
 }
 
 fn overlay_path() -> PathBuf {
@@ -81,8 +96,12 @@ impl App {
             windows: Vec::new(),
             chosen: None,
             error: None,
+            update: Arc::new(Mutex::new(UpdateState::Idle)),
         };
         app.refresh_windows();
+        if app.settings.check_updates {
+            app.check_updates();
+        }
         app
     }
 
@@ -101,6 +120,78 @@ impl App {
             Ok(out) => self.error = Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
             Err(e) => self.error = Some(format!("Couldn't run {}: {e}", overlay_path().display())),
         }
+    }
+
+    fn check_updates(&self) {
+        let state = self.update.clone();
+        *state.lock().unwrap() = UpdateState::Checking;
+        std::thread::spawn(move || {
+            let next = match update::check() {
+                Ok(Some(u)) => UpdateState::Available(u),
+                Ok(None) => UpdateState::UpToDate,
+                Err(e) => UpdateState::Failed(format!("{e:#}")),
+            };
+            *state.lock().unwrap() = next;
+        });
+    }
+
+    fn install_update(&mut self, u: update::Update) {
+        self.stop();
+        let state = self.update.clone();
+        *state.lock().unwrap() = UpdateState::Installing;
+        std::thread::spawn(move || {
+            let next = match update::install(&u) {
+                Ok(()) => UpdateState::Installed(u.version.clone()),
+                Err(e) => UpdateState::Failed(format!("Update failed: {e:#}")),
+            };
+            *state.lock().unwrap() = next;
+        });
+    }
+
+    fn updates_ui(&mut self, ui: &mut egui::Ui) {
+        let state = self.update.lock().unwrap().clone();
+        section(ui, |ui| {
+            ui.strong("Updates");
+            ui.horizontal(|ui| {
+                ui.label(format!("Version {}", update::CURRENT));
+                let busy = matches!(state, UpdateState::Checking | UpdateState::Installing);
+                if ui.add_enabled(!busy, egui::Button::new("Check for updates")).clicked() {
+                    self.check_updates();
+                }
+            });
+            match &state {
+                UpdateState::Idle => {}
+                UpdateState::Checking => {
+                    ui.label("Checking…");
+                }
+                UpdateState::UpToDate => {
+                    ui.label("You have the latest version.");
+                }
+                UpdateState::Available(u) => {
+                    ui.label(format!("Version {} is available.", u.version));
+                    if !u.notes.trim().is_empty() {
+                        ui.small(u.notes.lines().take(6).collect::<Vec<_>>().join("\n"));
+                    }
+                    if ui.button(format!("Update to {}", u.version)).clicked() {
+                        self.install_update(u.clone());
+                    }
+                }
+                UpdateState::Installing => {
+                    ui.label("Downloading and installing…");
+                }
+                UpdateState::Installed(v) => {
+                    ui.label(format!("Version {v} is installed."));
+                    if ui.button("Restart FreeFrame").clicked() {
+                        self.stop();
+                        update::restart();
+                    }
+                }
+                UpdateState::Failed(e) => {
+                    ui.colored_label(egui::Color32::from_rgb(220, 150, 80), e);
+                }
+            }
+            ui.checkbox(&mut self.settings.check_updates, "Check when FreeFrame opens");
+        });
     }
 
     fn running(&mut self) -> bool {
@@ -287,6 +378,8 @@ impl eframe::App for App {
                 }
                 _ => {}
             }
+            ui.add_space(10.0);
+            self.updates_ui(ui);
         });
     }
 }

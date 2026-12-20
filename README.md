@@ -55,6 +55,31 @@ Linux note: the overlay is an X11 window so that it can stay above the game
 and let clicks through. Keep the game windowed; KDE puts a *fullscreen* game
 above every other window.
 
+## Updating
+
+The settings app checks GitHub for a newer release when it opens (you can
+turn that off) and has a **Check for updates** button. **Update to x.y.z**
+downloads the build for your system, checks it against the release's
+`SHA256SUMS`, replaces the program files and offers a restart. If you
+installed FreeFrame with the Arch package (files in `/usr/bin`), update it
+with pacman instead. Updates need the GitHub repository to be public; while
+it's private, GitHub won't share its releases with the app.
+
+## Making a release (ready-to-run downloads)
+
+GitHub Actions builds the Linux and Windows downloads for you:
+
+1. Raise `version` in the top-level `Cargo.toml` (for example to `0.1.1`),
+   run `cargo build` once so `Cargo.lock` updates, and commit.
+2. Tag and push: `git tag v0.1.1 && git push origin main v0.1.1`.
+3. The **Release** workflow builds both platforms and publishes a release with
+   `freeframe-0.1.1-linux-x86_64.tar.gz`, `freeframe-0.1.1-windows-x86_64.zip`
+   and `SHA256SUMS`. The app then offers the update.
+
+To build downloads for a tag that already exists (such as `v0.1.0`), open the
+repository's **Actions** tab, choose **Release**, then **Run workflow** and
+enter the tag.
+
 ## Building
 
 Requires Rust 1.95 or newer (`rustup`).

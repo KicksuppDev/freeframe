@@ -97,6 +97,8 @@ pub struct Settings {
     pub debug_flow: bool,
     /// Seconds to wait after "Scale" before capturing, so you can click the game.
     pub start_delay_secs: u32,
+    /// Look for a newer version on GitHub when the app opens.
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -112,6 +114,7 @@ impl Default for Settings {
             show_fps: true,
             debug_flow: false,
             start_delay_secs: 3,
+            check_updates: true,
         }
     }
 }
