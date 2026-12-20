@@ -31,6 +31,7 @@ struct Status {
     output_fps: f32,
     input: (u32, u32),
     output: (u32, u32),
+    motion: String,
 }
 
 #[derive(Clone)]
@@ -336,6 +337,7 @@ impl eframe::App for App {
                                 ui.selectable_value(&mut self.settings.flow_quality, q, q.label());
                             }
                         });
+                        ui.checkbox(&mut self.settings.hardware_flow, "Use the NVIDIA optical flow engine (RTX 30 or newer, experimental)");
                         ui.small("Works best when the game runs at a steady frame rate (cap it in the game or with MangoHud). Adds about one game frame of delay.");
                     }
                 });
@@ -387,6 +389,9 @@ impl eframe::App for App {
                     ui.label(format!("{}×{} upscaled to {}×{}", s.input.0, s.input.1, s.output.0, s.output.1));
                     if self.settings.show_fps {
                         ui.label(format!("Game: {:.0} fps, shown: {:.0} fps", s.capture_fps, s.output_fps));
+                    }
+                    if !s.motion.is_empty() {
+                        ui.label(format!("Motion estimated by: {}", s.motion));
                     }
                 }
                 "error" => {

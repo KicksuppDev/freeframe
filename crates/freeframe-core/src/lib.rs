@@ -13,6 +13,8 @@
 
 mod nis;
 mod nis_coef;
+#[cfg(any(target_os = "linux", windows))]
+pub mod nvof;
 pub mod settings;
 
 use anyhow::{anyhow, Result};
@@ -27,6 +29,9 @@ pub struct Gpu {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    /// Set when the NVIDIA optical flow engine can be used on this device.
+    #[cfg(any(target_os = "linux", windows))]
+    pub nvof: Option<nvof::NvOfCaps>,
 }
 
 /// PCI vendor id of NVIDIA.
@@ -35,7 +40,7 @@ pub const NVIDIA: u32 = 0x10DE;
 /// Picks the graphics card to use. `preferred` is a card name from
 /// [`list_gpus`]; when it's empty or not found, an NVIDIA card comes first,
 /// then any other dedicated card, then integrated graphics.
-pub fn pick_adapter(instance: &wgpu::Instance, surface: Option<&wgpu::Surface>, preferred: &str) -> Result<wgpu::Adapter> {
+pub fn pick_adapter(instance: &wgpu::Instance, surface: Option<&wgpu::Surface>, preferred: &str, prefer_vulkan: bool) -> Result<wgpu::Adapter> {
     let mut adapters: Vec<wgpu::Adapter> = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY))
         .into_iter()
         .filter(|a| surface.map(|s| a.is_surface_supported(s)).unwrap_or(true))
@@ -44,12 +49,20 @@ pub fn pick_adapter(instance: &wgpu::Instance, surface: Option<&wgpu::Surface>, 
         return Err(anyhow!("no graphics card with Vulkan (Linux) or DirectX 12 (Windows) support was found"));
     }
     if !preferred.is_empty() {
+        let backend_ok = |a: &wgpu::Adapter| !prefer_vulkan || a.get_info().backend == wgpu::Backend::Vulkan;
+        if let Some(i) = adapters.iter().position(|a| a.get_info().name == preferred && backend_ok(a)) {
+            return Ok(adapters.swap_remove(i));
+        }
         if let Some(i) = adapters.iter().position(|a| a.get_info().name == preferred) {
             return Ok(adapters.swap_remove(i));
         }
         log::warn!("graphics card \"{preferred}\" not found; choosing automatically");
     }
-    adapters.sort_by_key(adapter_rank);
+    adapters.sort_by_key(|a| {
+        let (vendor, kind) = adapter_rank(a);
+        let backend = (prefer_vulkan && a.get_info().backend != wgpu::Backend::Vulkan) as u8;
+        (vendor, kind, backend)
+    });
     Ok(adapters.remove(0))
 }
 
@@ -87,7 +100,7 @@ impl Gpu {
 
     pub fn headless_with(preferred: &str) -> Result<Gpu> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pick_adapter(&instance, None, preferred)?;
+        let adapter = pick_adapter(&instance, None, preferred, false)?;
         Self::from_adapter(instance, adapter)
     }
 
@@ -96,7 +109,7 @@ impl Gpu {
     }
 
     pub fn from_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Gpu> {
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let desc = wgpu::DeviceDescriptor {
             label: Some("freeframe"),
             required_features: wgpu::Features::empty(),
             required_limits: {
@@ -107,8 +120,29 @@ impl Gpu {
                 l
             },
             ..Default::default()
-        }))?;
-        Ok(Gpu { instance, adapter, device, queue })
+        };
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            match nvof::probe(&adapter) {
+                Ok(caps) => match nvof::open_device(&adapter, caps, &desc) {
+                    Ok((device, queue)) => {
+                        log::info!("NVIDIA optical flow engine available");
+                        return Ok(Gpu { instance, adapter, device, queue, nvof: Some(caps) });
+                    }
+                    Err(e) => log::warn!("optical flow engine unavailable: {e:#}"),
+                },
+                Err(e) => log::debug!("optical flow engine unavailable: {e:#}"),
+            }
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc))?;
+        Ok(Gpu {
+            instance,
+            adapter,
+            device,
+            queue,
+            #[cfg(any(target_os = "linux", windows))]
+            nvof: None,
+        })
     }
 
     pub fn adapter_name(&self) -> String {
@@ -126,6 +160,8 @@ enum Slot {
     Storage(wgpu::TextureFormat),
     Uniform,
     Sampler,
+    /// Storage buffer; `true` = read-only.
+    Buf(bool),
 }
 
 struct Kernel {
@@ -162,6 +198,11 @@ impl Kernel {
                         min_binding_size: None,
                     },
                     Slot::Sampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    Slot::Buf(read_only) => wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                 },
                 count: None,
             })
@@ -291,6 +332,29 @@ struct InterpParams {
 }
 
 const BLOCK: u32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PackParams { size: [u32; 2], pitch_words: u32, pad: u32 }
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct UnpackParams { grid: [u32; 2], pad: [u32; 2] }
+
+#[cfg(any(target_os = "linux", windows))]
+type HwEngine = nvof::NvOf;
+
+/// Motion estimation on the NVIDIA optical flow engine instead of shaders.
+struct HwFlow {
+    #[cfg(any(target_os = "linux", windows))]
+    engine: HwEngine,
+    luma: wgpu::Buffer,
+    out_fwd: wgpu::Buffer,
+    out_bwd: wgpu::Buffer,
+    /// Before the engine runs: luma and packing, per ring slot.
+    pre: [Vec<Pass>; 2],
+    /// After it: unpacking and interpolation, per ring slot.
+    post: [Vec<Pass>; 2],
+}
 const K_EASU: usize = 0;
 const K_RCAS: usize = 1;
 const K_SIMPLE: usize = 2;
@@ -299,7 +363,9 @@ const K_DOWN: usize = 4;
 const K_FLOW: usize = 5;
 const K_MEDIAN: usize = 6;
 const K_INTERP: usize = 7;
-const K_NIS: usize = 8;
+const K_PACK: usize = 8;
+const K_UNPACK: usize = 9;
+const K_NIS: usize = 10;
 
 /// Everything needed to turn captured frames into displayed frames.
 /// Rebuild it when the settings, the input size or the output size change.
@@ -319,6 +385,7 @@ pub struct Processor {
     slot: usize,
     have_prev: bool,
     multiplier: u32,
+    hw: Option<HwFlow>,
 }
 
 impl Processor {
@@ -336,6 +403,8 @@ impl Processor {
             Kernel::new(d, "flow", include_str!("shaders/flow.wgsl"), "search", &[tu, tu, tu, Slot::Storage(F::Rgba16Float), Slot::Uniform]),
             Kernel::new(d, "propagate", include_str!("shaders/median.wgsl"), "main", &[tu, tu, tu, Slot::Storage(F::Rgba16Float), Slot::Uniform]),
             Kernel::new(d, "interp", include_str!("shaders/interp.wgsl"), "main", &[tf, tf, tf, tf, Slot::Storage(F::Rgba8Unorm), Slot::Uniform, Slot::Sampler]),
+            Kernel::new(d, "pack", include_str!("shaders/pack.wgsl"), "main", &[tu, Slot::Buf(false), Slot::Uniform]),
+            Kernel::new(d, "unpack", include_str!("shaders/unpack.wgsl"), "main", &[Slot::Buf(true), Slot::Storage(F::Rgba16Float), Slot::Uniform]),
         ];
         let mut kernels = kernels;
         // NIS needs more workgroup memory than some GPUs offer; only build it if it fits.
@@ -459,6 +528,7 @@ impl Processor {
 
         // --- Motion estimation and interpolation ----------------------------
         let mut gen_passes: [Vec<Pass>; 2] = [Vec::new(), Vec::new()];
+        let mut hw: Option<HwFlow> = None;
         if multiplier > 1 {
             let fine = match settings.flow_quality {
                 FlowQuality::Quality => 0,
@@ -473,6 +543,28 @@ impl Processor {
             }
             let fine = fine.min(sizes.len() - 1);
             let coarsest = sizes.len() - 1;
+            #[cfg(any(target_os = "linux", windows))]
+            let engine = match (settings.hardware_flow, gpu.nvof) {
+                (true, Some(caps)) => match nvof::NvOf::new(&gpu.device, caps, sizes[0], settings.flow_quality) {
+                    Ok(e) => {
+                        log::info!("using the NVIDIA optical flow engine");
+                        Some(e)
+                    }
+                    Err(e) => {
+                        log::warn!("optical flow engine unavailable, using shaders: {e:#}");
+                        None
+                    }
+                },
+                (true, None) => {
+                    log::warn!("this graphics card or driver has no optical flow engine; using shaders");
+                    None
+                }
+                _ => None,
+            };
+            #[cfg(not(any(target_os = "linux", windows)))]
+            let engine: Option<()> = None;
+            // The engine gives one vector per 4x4 block of level 0.
+            let fine = if engine.is_some() { 0 } else { fine };
             let pyr: Vec<Vec<wgpu::TextureView>> = (0..2)
                 .map(|r| sizes.iter().enumerate().map(|(l, &s)| view(&tex(d, &format!("pyr{r}_{l}"), s, F::R32Float))).collect())
                 .collect();
@@ -519,6 +611,67 @@ impl Processor {
                 }))
                 .collect();
 
+            if let Some(engine) = engine {
+                let pitch = sizes[0].0.div_ceil(4) * 4;
+                let g0 = grid(0);
+                let buf = |label: &str, size: u64, usage: wgpu::BufferUsages| {
+                    let b = d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+                    // Written once so wgpu treats the contents as initialised and
+                    // never clears what the optical flow engine copies in.
+                    gpu.queue.write_buffer(&b, 0, &vec![0u8; size as usize]);
+                    b
+                };
+                let luma = buf("of luma", (pitch * sizes[0].1) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
+                let out_fwd = buf("of fwd", (g0.0 * g0.1 * 4) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+                let out_bwd = buf("of bwd", (g0.0 * g0.1 * 4) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+                let pack_u = uniform(d, &PackParams { size: [sizes[0].0, sizes[0].1], pitch_words: pitch / 4, pad: 0 });
+                let unpack_u = uniform(d, &UnpackParams { grid: [g0.0, g0.1], pad: [0; 2] });
+                let mut pre: [Vec<Pass>; 2] = [Vec::new(), Vec::new()];
+                let mut post: [Vec<Pass>; 2] = [Vec::new(), Vec::new()];
+                for s in 0..2 {
+                    let prev = 1 - s;
+                    pre[s].push(Pass {
+                        kernel: K_LUMA,
+                        bind: kernels[K_LUMA].bind(d, &[input_view.as_binding(), pyr[s][0].as_binding(), luma_u.as_entire_binding()]),
+                        groups: groups(sizes[0].0, sizes[0].1),
+                    });
+                    pre[s].push(Pass {
+                        kernel: K_PACK,
+                        bind: kernels[K_PACK].bind(d, &[pyr[s][0].as_binding(), luma.as_entire_binding(), pack_u.as_entire_binding()]),
+                        groups: groups(pitch / 4, sizes[0].1),
+                    });
+                    for (dir, src) in [&out_fwd, &out_bwd].into_iter().enumerate() {
+                        post[s].push(Pass {
+                            kernel: K_UNPACK,
+                            bind: kernels[K_UNPACK].bind(d, &[src.as_entire_binding(), flows[dir][0].1.as_binding(), unpack_u.as_entire_binding()]),
+                            groups: groups(g0.0, g0.1),
+                        });
+                    }
+                    for (i, u) in interp_u.iter().enumerate() {
+                        post[s].push(Pass {
+                            kernel: K_INTERP,
+                            bind: kernels[K_INTERP].bind(d, &[
+                                real_views[prev].as_binding(),
+                                real_views[s].as_binding(),
+                                flows[0][0].1.as_binding(),
+                                flows[1][0].1.as_binding(),
+                                interp_views[i].as_binding(),
+                                u.as_entire_binding(),
+                                wgpu::BindingResource::Sampler(&sampler),
+                            ]),
+                            groups: og,
+                        });
+                    }
+                }
+                #[cfg(any(target_os = "linux", windows))]
+                {
+                    hw = Some(HwFlow { engine, luma, out_fwd, out_bwd, pre, post });
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
+                {
+                    let _ = (engine, luma, out_fwd, out_bwd, pre, post);
+                }
+            }
             for s in 0..2 {
                 let prev = 1 - s;
                 let mut v = Vec::new();
@@ -587,6 +740,7 @@ impl Processor {
             slot: 1,
             have_prev: false,
             multiplier,
+            hw,
         }
     }
 
@@ -607,11 +761,36 @@ impl Processor {
 
     /// Records the work for the frame currently in [`Processor::input`].
     /// Returns how many frames are now ready to show, in order, via [`Processor::frame`].
-    pub fn process(&mut self, encoder: &mut wgpu::CommandEncoder) -> u32 {
+    pub fn process(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder) -> u32 {
         self.slot = 1 - self.slot;
         let s = self.slot;
-        let mut passes: Vec<&Pass> = self.upscale_passes[s].iter().collect();
         let generate = self.multiplier > 1;
+        if let Some(hw) = self.hw.as_mut() {
+            // Upscale and pack luma, submit, let the optical flow engine run,
+            // then unpack and interpolate in the caller's encoder.
+            let mut pre = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("freeframe pre") });
+            run_passes(&self.kernels, &mut pre, self.upscale_passes[s].iter().chain(hw.pre[s].iter()));
+            gpu.queue.submit(Some(pre.finish()));
+            #[cfg(any(target_os = "linux", windows))]
+            let ok = match hw.engine.run(&hw.luma, s, self.have_prev, &hw.out_fwd, &hw.out_bwd) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::warn!("optical flow engine failed: {e:#}");
+                    false
+                }
+            };
+            #[cfg(not(any(target_os = "linux", windows)))]
+            let ok = false;
+            let count = if ok && self.have_prev {
+                run_passes(&self.kernels, encoder, hw.post[s].iter());
+                self.multiplier
+            } else {
+                1
+            };
+            self.have_prev = ok;
+            return count;
+        }
+        let mut passes: Vec<&Pass> = self.upscale_passes[s].iter().collect();
         if generate {
             // The pyramid must be built even for the first frame, so the next
             // frame has something to compare against.
@@ -622,17 +801,15 @@ impl Processor {
                 passes.extend(gp.iter().filter(|p| p.kernel == K_LUMA || p.kernel == K_DOWN));
             }
         }
-        {
-            let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("freeframe"), timestamp_writes: None });
-            for p in passes {
-                cp.set_pipeline(&self.kernels[p.kernel].pipeline);
-                cp.set_bind_group(0, &p.bind, &[]);
-                cp.dispatch_workgroups(p.groups.0, p.groups.1, 1);
-            }
-        }
+        run_passes(&self.kernels, encoder, passes.into_iter());
         let count = if generate && self.have_prev { self.multiplier } else { 1 };
         self.have_prev = true;
         count
+    }
+
+    /// True when motion is estimated on the NVIDIA optical flow engine.
+    pub fn uses_hardware_flow(&self) -> bool {
+        self.hw.is_some()
     }
 
     /// Frame `i` of the last [`Processor::process`] call: generated frames first,
@@ -656,6 +833,15 @@ impl Processor {
     /// Forget the previous frame (for example after a scene cut or a resize).
     pub fn reset_history(&mut self) {
         self.have_prev = false;
+    }
+}
+
+fn run_passes<'a>(kernels: &[Kernel], encoder: &mut wgpu::CommandEncoder, passes: impl Iterator<Item = &'a Pass>) {
+    let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("freeframe"), timestamp_writes: None });
+    for p in passes {
+        cp.set_pipeline(&kernels[p.kernel].pipeline);
+        cp.set_bind_group(0, &p.bind, &[]);
+        cp.dispatch_workgroups(p.groups.0, p.groups.1, 1);
     }
 }
 

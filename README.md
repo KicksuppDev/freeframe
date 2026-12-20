@@ -71,6 +71,16 @@ there is one (handy on laptops with both Intel/AMD and NVIDIA graphics); you
 can choose another under **Display → Graphics card**. NIS, NVIDIA's own open
 source spatial upscaler, is the default upscaler on every card.
 
+**Optical flow engine (experimental):** on RTX 30 series and newer cards,
+"Use the NVIDIA optical flow engine" under Frame generation estimates motion
+on the card's dedicated optical flow hardware instead of with shaders. It
+uses the public Vulkan extension `VK_NV_optical_flow` that NVIDIA's driver
+provides (no NVIDIA SDK is included: its licence doesn't allow use in open
+source projects). On Windows this setting makes FreeFrame use Vulkan instead
+of DirectX 12. If the card, driver or setup can't do it, FreeFrame quietly
+uses the shader version; the app shows which one is running. RTX 20 series
+cards don't offer this extension, so they use the shaders.
+
 On Linux (Wayland), use NVIDIA driver 555 or newer, Xwayland 24.1+ and Plasma
 6.1+: these bring explicit sync, which Proton games and the FreeFrame overlay
 (both XWayland windows) need to show frames without flicker or stutter.

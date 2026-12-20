@@ -191,7 +191,7 @@ impl App {
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance.create_surface(window.clone())?;
-        let adapter = freeframe_core::pick_adapter(&instance, Some(&surface), &self.settings.gpu)?;
+        let adapter = freeframe_core::pick_adapter(&instance, Some(&surface), &self.settings.gpu, self.settings.hardware_flow)?;
         let gpu = Gpu::from_adapter(instance, adapter)?;
         log::info!("GPU: {}", gpu.adapter_name());
         self.stats.gpu = gpu.adapter_name();
@@ -237,6 +237,14 @@ impl App {
             self.queue.clear();
             self.stats.input = in_size;
             self.stats.output = out_size;
+            let hw = gfx.processor.as_ref().map(|p| p.uses_hardware_flow()).unwrap_or(false);
+            self.stats.motion = if self.settings.frame_gen == freeframe_core::FrameGenMode::Off {
+                String::new()
+            } else if hw {
+                "NVIDIA optical flow engine".into()
+            } else {
+                "shaders".into()
+            };
 
             let scaled = out_size != in_size;
             // Without upscaling, put the picture exactly over the game window,
@@ -268,7 +276,7 @@ impl App {
         self.queue.clear();
         processor.upload(&gfx.gpu.queue, &frame.data, frame.stride);
         let mut enc = gfx.gpu.device.create_command_encoder(&Default::default());
-        let count = processor.process(&mut enc);
+        let count = processor.process(&gfx.gpu, &mut enc);
         gfx.gpu.queue.submit(Some(enc.finish()));
         // Spread the frames evenly over one capture interval.
         let step = self.interval / count;

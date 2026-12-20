@@ -107,6 +107,9 @@ pub struct Settings {
     pub scale_cursor: bool,
     /// Graphics card name; empty = automatic (NVIDIA first).
     pub gpu: String,
+    /// Estimate motion on the optical flow engine of NVIDIA RTX 30+ cards
+    /// (experimental; falls back to the shader version when unavailable).
+    pub hardware_flow: bool,
 }
 
 impl Default for Settings {
@@ -125,6 +128,7 @@ impl Default for Settings {
             check_updates: true,
             scale_cursor: true,
             gpu: String::new(),
+            hardware_flow: false,
         }
     }
 }

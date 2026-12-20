@@ -110,7 +110,7 @@ fn main() -> Result<()> {
             let mut p = Processor::new(&gpu, &settings, ins, outs, fmt);
             p.upload(&gpu.queue, &img, ins.0 * 4);
             let mut enc = gpu.device.create_command_encoder(&Default::default());
-            let n = p.process(&mut enc);
+            let n = p.process(&gpu, &mut enc);
             gpu.queue.submit(Some(enc.finish()));
             save(&output, outs, read_rgba(&gpu, p.frame_texture(0, n)))?;
             eprintln!("wrote {output} ({}x{})", outs.0, outs.1);
@@ -132,7 +132,7 @@ fn main() -> Result<()> {
             for img in [&a, &b] {
                 p.upload(&gpu.queue, img, ins.0 * 4);
                 let mut enc = gpu.device.create_command_encoder(&Default::default());
-                let n = p.process(&mut enc);
+                let n = p.process(&gpu, &mut enc);
                 gpu.queue.submit(Some(enc.finish()));
                 if n > 1 {
                     for i in 0..n - 1 {
@@ -187,7 +187,7 @@ fn main() -> Result<()> {
             for _ in 0..frames {
                 p.upload(&gpu.queue, &data, width * 4);
                 let mut enc = gpu.device.create_command_encoder(&Default::default());
-                p.process(&mut enc);
+                p.process(&gpu, &mut enc);
                 gpu.queue.submit(Some(enc.finish()));
                 gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
             }

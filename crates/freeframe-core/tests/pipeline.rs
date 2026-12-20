@@ -53,7 +53,7 @@ fn fsr_keeps_flat_colour_flat() {
     let mut p = Processor::new(&gpu, &settings, (w, h), (96, 72), wgpu::TextureFormat::Rgba8Unorm);
     p.upload(&gpu.queue, &data, w * 4);
     let mut enc = gpu.device.create_command_encoder(&Default::default());
-    let n = p.process(&mut enc);
+    let n = p.process(&gpu, &mut enc);
     gpu.queue.submit(Some(enc.finish()));
     let out = read_rgba(&gpu, p.frame_texture(0, n));
     for px in out.chunks(4) {
@@ -74,7 +74,7 @@ fn generated_frame_follows_motion() {
     for f in [&a, &b] {
         p.upload(&gpu.queue, f, w * 4);
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        n = p.process(&mut enc);
+        n = p.process(&gpu, &mut enc);
         gpu.queue.submit(Some(enc.finish()));
     }
     assert_eq!(n, 2, "one generated frame plus the real one");
@@ -95,10 +95,31 @@ fn nis_keeps_flat_colour_flat() {
     let mut p = Processor::new(&gpu, &settings, (w, h), (96, 72), wgpu::TextureFormat::Rgba8Unorm);
     p.upload(&gpu.queue, &data, w * 4);
     let mut enc = gpu.device.create_command_encoder(&Default::default());
-    let n = p.process(&mut enc);
+    let n = p.process(&gpu, &mut enc);
     gpu.queue.submit(Some(enc.finish()));
     let out = read_rgba(&gpu, p.frame_texture(0, n));
     for px in out.chunks(4) {
         assert!((px[0] as i32 - 90).abs() <= 2 && (px[1] as i32 - 140).abs() <= 2 && (px[2] as i32 - 200).abs() <= 2, "{px:?}");
+    }
+}
+
+#[test]
+fn hardware_flow_setting_falls_back_to_shaders() {
+    let Some(gpu) = gpu() else { return };
+    let (w, h) = (320, 240);
+    let settings = Settings { scaling: ScalingMode::Off, frame_gen: FrameGenMode::X2, hardware_flow: true, ..Default::default() };
+    let mut p = Processor::new(&gpu, &settings, (w, h), (w, h), wgpu::TextureFormat::Rgba8Unorm);
+    let a = pattern(w, h, 0.0);
+    let b = pattern(w, h, 12.0);
+    let mut n = 0;
+    for f in [&a, &b] {
+        p.upload(&gpu.queue, f, w * 4);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        n = p.process(&gpu, &mut enc);
+        gpu.queue.submit(Some(enc.finish()));
+    }
+    // Without an RTX card the shader path must still produce generated frames.
+    if !p.uses_hardware_flow() {
+        assert_eq!(n, 2);
     }
 }

@@ -9,7 +9,7 @@ license = "GPL-3.0-or-later"
 repository = ""
 
 [workspace.dependencies]
-wgpu = "31"
+wgpu = { version = "31", features = ["vulkan"] }
 pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }
 anyhow = "1"

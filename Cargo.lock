@@ -1142,6 +1142,7 @@ name = "freeframe-core"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "ash",
  "bytemuck",
  "directories",
  "log",

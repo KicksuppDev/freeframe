@@ -31,6 +31,9 @@ Per captured frame (all compute shaders, `src/shaders/`):
    level plus a small local search; `median.wgsl` (neighbour propagation)
    re-tests each block with its neighbours' vectors. Flow quality picks the
    finest level: Quality = level 0, Balanced/Performance = level 1.
+   With "Use the NVIDIA optical flow engine" on, steps 2–3 are replaced by
+   `pack.wgsl` → `VK_NV_optical_flow` (forward and backward, one vector per
+   4×4 block of level 0, see `nvof.rs`) → `unpack.wgsl`.
 4. **Interpolate**: `interp.wgsl` builds frames at t = 1/n … (n−1)/n from the two
    upscaled frames using Super SloMo's intermediate-flow approximation and
    forward/backward consistency weights for occlusions.
@@ -59,10 +62,12 @@ captured frame of latency, as with every interpolation-based frame generator.
    `vkQueuePresentKHR` inside the game. Proton runs BIGFOOT through
    DXVK/VKD3D on Vulkan, so this works there, removes capture latency and
    works under native Wayland. Same shaders, compiled to SPIR-V with naga.
-4. **NVIDIA hardware optical flow** (RTX 20 series and newer): use the
-   card's optical flow engine through NVIDIA's Optical Flow SDK for faster,
-   finer motion estimation, keeping the shader version for other cards.
-   Licence of the SDK to be checked first.
+4. **NVIDIA hardware optical flow**: first version done (`nvof.rs`, opt-in,
+   RTX 30+), through the public `VK_NV_optical_flow` Vulkan extension. The
+   Optical Flow SDK itself is not used: its DesignWorks licence forbids use
+   that makes it subject to an open source licence. Still to do: test and tune
+   on real RTX cards, use its cost output for occlusion weights, and run it
+   at full instead of half resolution on fast cards.
 5. **Better frame generation**: occlusion-aware splatting, sub-pixel flow,
    HUD detection, scene-cut detection, and optionally a small neural refiner.
 6. **More scalers**: xBR/Anime4K-style modes,

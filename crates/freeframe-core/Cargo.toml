@@ -14,3 +14,6 @@ toml.workspace = true
 directories.workspace = true
 log.workspace = true
 pollster.workspace = true
+
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+ash = "0.38"

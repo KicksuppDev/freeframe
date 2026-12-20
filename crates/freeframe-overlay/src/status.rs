@@ -15,6 +15,7 @@ pub struct Status {
     pub output_fps: f32,
     pub input: (u32, u32),
     pub output: (u32, u32),
+    pub motion: String,
 }
 
 pub fn path() -> Option<std::path::PathBuf> {
@@ -51,6 +52,7 @@ pub fn write_stopped() {
 #[derive(Default)]
 pub struct Stats {
     pub gpu: String,
+    pub motion: String,
     pub target: String,
     pub input: (u32, u32),
     pub output: (u32, u32),
@@ -84,6 +86,7 @@ impl Stats {
             output_fps: self.outputs as f32 / secs,
             input: self.input,
             output: self.output,
+            motion: self.motion.clone(),
         };
         write(&s);
         self.captures = 0;
