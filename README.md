@@ -99,18 +99,15 @@ it's private, GitHub won't share its releases with the app.
 
 ## Making a release (ready-to-run downloads)
 
-GitHub Actions builds the Linux and Windows downloads for you:
+Releases publish themselves. Raise `version` in the top-level `Cargo.toml`
+(for example to `0.1.2`), run `cargo build` once so `Cargo.lock` updates, and
+push to main. The **Release** workflow sees a version without a release,
+builds Linux and Windows, and publishes `freeframe-<version>-linux-x86_64.tar.gz`,
+`freeframe-<version>-windows-x86_64.zip` and `SHA256SUMS`. The app then offers
+the update. Pushes that keep the same version publish nothing.
 
-1. Raise `version` in the top-level `Cargo.toml` (for example to `0.1.1`),
-   run `cargo build` once so `Cargo.lock` updates, and commit.
-2. Tag and push: `git tag v0.1.1 && git push origin main v0.1.1`.
-3. The **Release** workflow builds both platforms and publishes a release with
-   `freeframe-0.1.1-linux-x86_64.tar.gz`, `freeframe-0.1.1-windows-x86_64.zip`
-   and `SHA256SUMS`. The app then offers the update.
-
-You can also do it from the browser: open the repository's **Actions** tab,
-choose **Release**, then **Run workflow**, and enter the version tag (for
-example `v0.1.0`). The workflow makes the tag and the release for you.
+To rebuild the current version's downloads by hand, open **Actions**, choose
+**Release**, then **Run workflow**.
 
 ## Building
 
