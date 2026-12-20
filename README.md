@@ -76,9 +76,9 @@ GitHub Actions builds the Linux and Windows downloads for you:
    `freeframe-0.1.1-linux-x86_64.tar.gz`, `freeframe-0.1.1-windows-x86_64.zip`
    and `SHA256SUMS`. The app then offers the update.
 
-To build downloads for a tag that already exists (such as `v0.1.0`), open the
-repository's **Actions** tab, choose **Release**, then **Run workflow** and
-enter the tag.
+You can also do it from the browser: open the repository's **Actions** tab,
+choose **Release**, then **Run workflow**, and enter the version tag (for
+example `v0.1.0`). The workflow makes the tag and the release for you.
 
 ## Building
 

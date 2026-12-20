@@ -1,6 +1,7 @@
 # Builds ready-to-run Linux and Windows downloads and attaches them to a
 # GitHub release. Runs when a version tag such as v0.1.1 is pushed, or by
-# hand from the Actions tab ("Run workflow") for an existing tag.
+# hand from the Actions tab ("Run workflow"): enter the version tag and the
+# release (and tag, if it doesn't exist yet) is made from the chosen branch.
 name: Release
 
 on:
@@ -9,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to build, for example v0.1.0"
+        description: "Version tag, for example v0.1.0 (must match Cargo.toml)"
         required: true
 
 permissions:
@@ -31,8 +32,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -85,6 +84,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
           name: FreeFrame ${{ env.TAG }}
           generate_release_notes: true
           files: |
