@@ -31,6 +31,9 @@ struct Args {
     /// Print the windows that can be captured (id, tab, title) and exit.
     #[arg(long)]
     list: bool,
+    /// Print the graphics cards that can be used, one per line, and exit.
+    #[arg(long)]
+    list_gpus: bool,
     /// Capture this window (X11 window id or Windows HWND, decimal).
     #[arg(long)]
     window: Option<u64>,
@@ -42,6 +45,12 @@ struct Args {
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = Args::parse();
+    if args.list_gpus {
+        for name in freeframe_core::list_gpus() {
+            println!("{name}");
+        }
+        return Ok(());
+    }
     if args.list {
         for t in capture::list_windows()? {
             println!("{}\t{}", t.id, t.title.replace(['\t', '\n'], " "));
@@ -182,13 +191,7 @@ impl App {
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance.create_surface(window.clone())?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| anyhow::anyhow!("no GPU can draw to this window: {e}"))?;
+        let adapter = freeframe_core::pick_adapter(&instance, Some(&surface), &self.settings.gpu)?;
         let gpu = Gpu::from_adapter(instance, adapter)?;
         log::info!("GPU: {}", gpu.adapter_name());
         self.stats.gpu = gpu.adapter_name();

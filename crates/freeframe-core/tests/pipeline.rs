@@ -85,3 +85,20 @@ fn generated_frame_follows_motion() {
     eprintln!("generated error {err:.2}, plain blend error {blend_err:.2}");
     assert!(err < blend_err * 0.5, "generated {err} vs blend {blend_err}");
 }
+
+#[test]
+fn nis_keeps_flat_colour_flat() {
+    let Some(gpu) = gpu() else { return };
+    let (w, h) = (64, 48);
+    let data: Vec<u8> = (0..w * h).flat_map(|_| [90u8, 140, 200, 255]).collect();
+    let settings = Settings { scaling: ScalingMode::Nis, frame_gen: FrameGenMode::Off, ..Default::default() };
+    let mut p = Processor::new(&gpu, &settings, (w, h), (96, 72), wgpu::TextureFormat::Rgba8Unorm);
+    p.upload(&gpu.queue, &data, w * 4);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    let n = p.process(&mut enc);
+    gpu.queue.submit(Some(enc.finish()));
+    let out = read_rgba(&gpu, p.frame_texture(0, n));
+    for px in out.chunks(4) {
+        assert!((px[0] as i32 - 90).abs() <= 2 && (px[1] as i32 - 140).abs() <= 2 && (px[2] as i32 - 200).abs() <= 2, "{px:?}");
+    }
+}

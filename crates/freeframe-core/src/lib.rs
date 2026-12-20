@@ -11,6 +11,8 @@
 //! The caller then presents [`Processor::frame`] `0..count` in order.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod nis;
+mod nis_coef;
 pub mod settings;
 
 use anyhow::{anyhow, Result};
@@ -27,24 +29,83 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
 }
 
+/// PCI vendor id of NVIDIA.
+pub const NVIDIA: u32 = 0x10DE;
+
+/// Picks the graphics card to use. `preferred` is a card name from
+/// [`list_gpus`]; when it's empty or not found, an NVIDIA card comes first,
+/// then any other dedicated card, then integrated graphics.
+pub fn pick_adapter(instance: &wgpu::Instance, surface: Option<&wgpu::Surface>, preferred: &str) -> Result<wgpu::Adapter> {
+    let mut adapters: Vec<wgpu::Adapter> = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY))
+        .into_iter()
+        .filter(|a| surface.map(|s| a.is_surface_supported(s)).unwrap_or(true))
+        .collect();
+    if adapters.is_empty() {
+        return Err(anyhow!("no graphics card with Vulkan (Linux) or DirectX 12 (Windows) support was found"));
+    }
+    if !preferred.is_empty() {
+        if let Some(i) = adapters.iter().position(|a| a.get_info().name == preferred) {
+            return Ok(adapters.swap_remove(i));
+        }
+        log::warn!("graphics card \"{preferred}\" not found; choosing automatically");
+    }
+    adapters.sort_by_key(adapter_rank);
+    Ok(adapters.remove(0))
+}
+
+/// NVIDIA first, then dedicated, integrated, virtual and software adapters.
+fn adapter_rank(a: &wgpu::Adapter) -> (u8, u8) {
+    let i = a.get_info();
+    let kind = match i.device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu | wgpu::DeviceType::Other => 2,
+        wgpu::DeviceType::Cpu => 3,
+    };
+    (if i.vendor == NVIDIA { 0 } else { 1 }, kind)
+}
+
+/// Names of the graphics cards FreeFrame can use, best first.
+pub fn list_gpus() -> Vec<String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let mut adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY));
+    adapters.sort_by_key(adapter_rank);
+    let mut out: Vec<String> = Vec::new();
+    for a in adapters {
+        let name = a.get_info().name;
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
 impl Gpu {
     pub fn headless() -> Result<Gpu> {
+        Self::headless_with("")
+    }
+
+    pub fn headless_with(preferred: &str) -> Result<Gpu> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| anyhow!("no GPU adapter found: {e}"))?;
+        let adapter = pick_adapter(&instance, None, preferred)?;
         Self::from_adapter(instance, adapter)
+    }
+
+    pub fn is_nvidia(&self) -> bool {
+        self.adapter.get_info().vendor == NVIDIA
     }
 
     pub fn from_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Gpu> {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("freeframe"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            required_limits: {
+                let have = adapter.limits();
+                let mut l = wgpu::Limits::default().using_resolution(have.clone());
+                // NIS keeps about 22 KB per workgroup in shared memory.
+                l.max_compute_workgroup_storage_size = have.max_compute_workgroup_storage_size.max(l.max_compute_workgroup_storage_size);
+                l
+            },
             ..Default::default()
         }))?;
         Ok(Gpu { instance, adapter, device, queue })
@@ -238,6 +299,7 @@ const K_DOWN: usize = 4;
 const K_FLOW: usize = 5;
 const K_MEDIAN: usize = 6;
 const K_INTERP: usize = 7;
+const K_NIS: usize = 8;
 
 /// Everything needed to turn captured frames into displayed frames.
 /// Rebuild it when the settings, the input size or the output size change.
@@ -275,6 +337,12 @@ impl Processor {
             Kernel::new(d, "propagate", include_str!("shaders/median.wgsl"), "main", &[tu, tu, tu, Slot::Storage(F::Rgba16Float), Slot::Uniform]),
             Kernel::new(d, "interp", include_str!("shaders/interp.wgsl"), "main", &[tf, tf, tf, tf, Slot::Storage(F::Rgba8Unorm), Slot::Uniform, Slot::Sampler]),
         ];
+        let mut kernels = kernels;
+        // NIS needs more workgroup memory than some GPUs offer; only build it if it fits.
+        let nis_ok = gpu.device.limits().max_compute_workgroup_storage_size >= 22 * 1024;
+        if nis_ok {
+            kernels.push(Kernel::new(d, "nis", include_str!("shaders/nis.wgsl"), "main", &[Slot::Uniform, Slot::Sampler, tf, Slot::Storage(F::Rgba8Unorm), tu, tu]));
+        }
         let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -305,12 +373,47 @@ impl Processor {
         let interp_views: Vec<_> = interp.iter().map(view).collect();
 
         // --- Upscaling -----------------------------------------------------
-        let sharpen = settings.sharpness > 0.001 && matches!(settings.scaling, ScalingMode::Fsr1 | ScalingMode::Bilinear);
+        // NIS covers 1x to 2x and sharpens by itself; outside that range, or
+        // if the GPU can't run it, fall back to FSR 1.
+        let use_nis = settings.scaling == ScalingMode::Nis && nis_ok && out_size != in_size && nis::supports(in_size, out_size);
+        let scaling = if settings.scaling == ScalingMode::Nis && !use_nis && out_size != in_size {
+            log::warn!("NIS can't do {in_size:?} -> {out_size:?} here; using FSR 1");
+            ScalingMode::Fsr1
+        } else {
+            settings.scaling
+        };
+        let sharpen = !use_nis && settings.sharpness > 0.001 && matches!(scaling, ScalingMode::Fsr1 | ScalingMode::Bilinear);
+        let nis_res = if use_nis {
+            let coef = |name: &str, table: &[[f32; 8]; 64]| {
+                d.create_texture_with_data(
+                    &gpu.queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some(name),
+                        size: wgpu::Extent3d { width: 2, height: 64, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: F::Rgba32Float,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    bytemuck::cast_slice(table),
+                )
+            };
+            let cs = view(&coef("nis coef scale", &nis_coef::COEF_SCALE));
+            let cu = view(&coef("nis coef usm", &nis_coef::COEF_USM));
+            let u = uniform(d, &nis::scaler_config(settings.sharpness, in_size, out_size));
+            Some((cs, cu, u))
+        } else {
+            None
+        };
         let easu_u = uniform(d, &EasuParams { in_size: [in_size.0 as f32, in_size.1 as f32], out_size: [out_size.0 as f32, out_size.1 as f32] });
         let simple_u = uniform(d, &SimpleParams {
             in_size: [in_size.0 as f32, in_size.1 as f32],
             out_size: [out_size.0 as f32, out_size.1 as f32],
-            mode: if settings.scaling == ScalingMode::Bilinear { 1 } else { 0 },
+            mode: if scaling == ScalingMode::Bilinear { 1 } else { 0 },
             pad: [0; 3],
         });
         let rcas_u = uniform(d, &RcasParams { size: [out_size.0 as f32, out_size.1 as f32], sharpness: settings.rcas_constant(), denoise: 1.0 });
@@ -318,7 +421,20 @@ impl Processor {
         let upscale_passes = [0, 1].map(|s| {
             let target = if sharpen { &stage_view } else { &real_views[s] };
             let mut v = Vec::new();
-            if settings.scaling == ScalingMode::Fsr1 && out_size != in_size {
+            if let Some((cs, cu, u)) = &nis_res {
+                v.push(Pass {
+                    kernel: K_NIS,
+                    bind: kernels[K_NIS].bind(d, &[
+                        u.as_entire_binding(),
+                        wgpu::BindingResource::Sampler(&sampler),
+                        input_view.as_binding(),
+                        real_views[s].as_binding(),
+                        cs.as_binding(),
+                        cu.as_binding(),
+                    ]),
+                    groups: (out_size.0.div_ceil(nis::BLOCK_WIDTH), out_size.1.div_ceil(nis::BLOCK_HEIGHT)),
+                });
+            } else if scaling == ScalingMode::Fsr1 && out_size != in_size {
                 v.push(Pass {
                     kernel: K_EASU,
                     bind: kernels[K_EASU].bind(d, &[input_view.as_binding(), target.as_binding(), easu_u.as_entire_binding()]),

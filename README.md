@@ -13,8 +13,9 @@ has not yet been run on a real GPU or on Windows. First target game: BIGFOOT.
 1. Captures a game window (Windows Graphics Capture on Windows 11, X11 /
    XWayland on Linux; Proton and Wine games are XWayland windows on KDE
    Plasma Wayland too).
-2. Upscales each frame with **AMD FSR 1** (EASU + RCAS sharpening), bilinear,
-   or integer/nearest for pixel art.
+2. Upscales each frame with **NVIDIA Image Scaling (NIS)** (the default, for
+   1x to 2x), **AMD FSR 1** (EASU + RCAS sharpening), bilinear, or
+   integer/nearest for pixel art.
 3. Estimates motion between frames on the GPU (hierarchical block matching,
    forward and backward) and synthesises **2x, 3x or 4x** frames with
    motion-compensated interpolation.
@@ -28,7 +29,7 @@ DirectX 12 on Windows, Metal later for macOS).
 
 | Technology | Needs from the game | Works on "any game"? | In FreeFrame |
 |---|---|---|---|
-| FSR 1, NIS | only the finished image | yes | FSR 1 now, NIS later |
+| FSR 1, NIS | only the finished image | yes | both |
 | Frame generation from captured frames (like LSFG) | only the finished image | yes | yes, our own algorithm |
 | DLSS / DLSS Frame Generation | motion vectors, depth, camera jitter from the engine; NVIDIA's closed SDK | **no** | not possible this way |
 | XeSS | the same engine data; Intel's closed, Windows-only SDK | **no** | not possible this way |
@@ -62,6 +63,19 @@ upscaled picture where it really is over the game, so what you click is what
 you see. Clicks outside the game window's area are ignored rather than
 landing on your desktop. With upscaling off (frame generation only), the
 picture sits exactly over the game window, so nothing needs remapping.
+
+## NVIDIA cards
+
+NVIDIA is the main target. FreeFrame picks an NVIDIA card automatically when
+there is one (handy on laptops with both Intel/AMD and NVIDIA graphics); you
+can choose another under **Display → Graphics card**. NIS, NVIDIA's own open
+source spatial upscaler, is the default upscaler on every card.
+
+On Linux (Wayland), use NVIDIA driver 555 or newer, Xwayland 24.1+ and Plasma
+6.1+: these bring explicit sync, which Proton games and the FreeFrame overlay
+(both XWayland windows) need to show frames without flicker or stutter.
+CachyOS ships them by default (`nvidia-open` or `nvidia` packages);
+`nvidia-smi` shows your driver version.
 
 ## Updating
 

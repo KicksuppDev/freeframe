@@ -50,6 +50,7 @@ struct App {
     chosen: Option<u64>,
     error: Option<String>,
     update: Arc<Mutex<UpdateState>>,
+    gpus: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -97,7 +98,11 @@ impl App {
             chosen: None,
             error: None,
             update: Arc::new(Mutex::new(UpdateState::Idle)),
+            gpus: Vec::new(),
         };
+        if let Ok(out) = command().arg("--list-gpus").output() {
+            app.gpus = String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).filter(|l| !l.is_empty()).collect();
+        }
         app.refresh_windows();
         if app.settings.check_updates {
             app.check_updates();
@@ -310,8 +315,11 @@ impl eframe::App for App {
                     if self.settings.scaling != ScalingMode::Off && cfg!(target_os = "linux") {
                         ui.checkbox(&mut self.settings.scale_cursor, "Line up the mouse with the upscaled picture");
                     }
-                    if matches!(self.settings.scaling, ScalingMode::Fsr1 | ScalingMode::Bilinear) {
+                    if matches!(self.settings.scaling, ScalingMode::Fsr1 | ScalingMode::Bilinear | ScalingMode::Nis) {
                         ui.add(egui::Slider::new(&mut self.settings.sharpness, 0.0..=1.0).text("Sharpness"));
+                    }
+                    if self.settings.scaling == ScalingMode::Nis {
+                        ui.small("NIS upscales up to 2x; for bigger jumps FreeFrame uses FSR 1.");
                     }
                 });
 
@@ -334,6 +342,14 @@ impl eframe::App for App {
 
                 section(ui, |ui| {
                     ui.strong("Display");
+                    let auto = "Automatic (NVIDIA first)".to_string();
+                    let shown = if self.settings.gpu.is_empty() { auto.clone() } else { self.settings.gpu.clone() };
+                    egui::ComboBox::from_label("Graphics card").selected_text(shown).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.settings.gpu, String::new(), auto);
+                        for g in self.gpus.clone() {
+                            ui.selectable_value(&mut self.settings.gpu, g.clone(), g);
+                        }
+                    });
                     ui.checkbox(&mut self.settings.vsync, "Sync to the screen's refresh (less tearing)");
                     ui.checkbox(&mut self.settings.show_fps, "Show frame rates here");
                     ui.checkbox(&mut self.settings.debug_flow, "Show the motion field (for testing)");

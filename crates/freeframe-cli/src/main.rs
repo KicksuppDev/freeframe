@@ -14,7 +14,7 @@ struct Cli {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum Mode { Fsr, Bilinear, Nearest }
+enum Mode { Fsr, Nis, Bilinear, Nearest }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Quality { Performance, Balanced, Quality }
@@ -100,7 +100,7 @@ fn main() -> Result<()> {
         Cmd::Upscale { input, output, scale, mode, sharpness } => {
             let img = load(&input)?;
             let settings = Settings {
-                scaling: match mode { Mode::Fsr => ScalingMode::Fsr1, Mode::Bilinear => ScalingMode::Bilinear, Mode::Nearest => ScalingMode::Nearest },
+                scaling: match mode { Mode::Fsr => ScalingMode::Fsr1, Mode::Nis => ScalingMode::Nis, Mode::Bilinear => ScalingMode::Bilinear, Mode::Nearest => ScalingMode::Nearest },
                 sharpness,
                 frame_gen: FrameGenMode::Off,
                 ..Default::default()

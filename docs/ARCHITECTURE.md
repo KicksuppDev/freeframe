@@ -20,8 +20,10 @@ Settings and status live in the user config folder
 
 Per captured frame (all compute shaders, `src/shaders/`):
 
-1. **Upscale**: `easu.wgsl` (FSR 1 EASU) or `simple.wgsl` (bilinear / nearest),
-   then `rcas.wgsl` (FSR 1 RCAS sharpening) into a ring of two output frames.
+1. **Upscale**: `nis.wgsl` (NVIDIA Image Scaling, 1x to 2x, sharpens by
+   itself), or `easu.wgsl` (FSR 1 EASU) / `simple.wgsl` (bilinear / nearest)
+   followed by `rcas.wgsl` (FSR 1 RCAS sharpening), into a ring of two output
+   frames. `tools/gen-nis.sh` regenerates the NIS shader from NVIDIA's SDK.
 2. **Luma pyramid**: `luma.wgsl` (half resolution), `down.wgsl` until ~96 px wide.
 3. **Motion**, both directions (A→B and B→A), coarsest level first:
    `flow.wgsl` does block matching (8×8 patches, one vector per 4×4 block)
@@ -57,10 +59,14 @@ captured frame of latency, as with every interpolation-based frame generator.
    `vkQueuePresentKHR` inside the game. Proton runs BIGFOOT through
    DXVK/VKD3D on Vulkan, so this works there, removes capture latency and
    works under native Wayland. Same shaders, compiled to SPIR-V with naga.
-4. **Better frame generation**: occlusion-aware splatting, sub-pixel flow,
+4. **NVIDIA hardware optical flow** (RTX 20 series and newer): use the
+   card's optical flow engine through NVIDIA's Optical Flow SDK for faster,
+   finer motion estimation, keeping the shader version for other cards.
+   Licence of the SDK to be checked first.
+5. **Better frame generation**: occlusion-aware splatting, sub-pixel flow,
    HUD detection, scene-cut detection, and optionally a small neural refiner.
-5. **More scalers**: NVIDIA Image Scaling (MIT), xBR/Anime4K-style modes,
+6. **More scalers**: xBR/Anime4K-style modes,
    per-game profiles, a global hotkey.
-6. **Games that already ship DLSS/FSR2/XeSS**: optional OptiScaler-style
+7. **Games that already ship DLSS/FSR2/XeSS**: optional OptiScaler-style
    upscaler swap (check OptiScaler's licence before reusing anything).
-7. **macOS**: ScreenCaptureKit capture + Metal via wgpu.
+8. **macOS**: ScreenCaptureKit capture + Metal via wgpu.

@@ -15,16 +15,19 @@ pub enum ScalingMode {
     Bilinear,
     /// AMD FidelityFX Super Resolution 1 (EASU + RCAS).
     Fsr1,
+    /// NVIDIA Image Scaling (1x to 2x, with its own sharpening).
+    Nis,
 }
 
 impl ScalingMode {
-    pub const ALL: [ScalingMode; 4] = [Self::Fsr1, Self::Bilinear, Self::Nearest, Self::Off];
+    pub const ALL: [ScalingMode; 5] = [Self::Nis, Self::Fsr1, Self::Bilinear, Self::Nearest, Self::Off];
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
             Self::Nearest => "Integer / nearest",
             Self::Bilinear => "Bilinear",
             Self::Fsr1 => "AMD FSR 1",
+            Self::Nis => "NVIDIA Image Scaling (NIS)",
         }
     }
 }
@@ -102,12 +105,14 @@ pub struct Settings {
     /// Hide the real cursor and draw it on the upscaled picture where it
     /// really is over the game, so clicks land where you see them.
     pub scale_cursor: bool,
+    /// Graphics card name; empty = automatic (NVIDIA first).
+    pub gpu: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            scaling: ScalingMode::Fsr1,
+            scaling: ScalingMode::Nis,
             sharpness: 0.5,
             fit_to_screen: true,
             scale_factor: 1.5,
@@ -119,6 +124,7 @@ impl Default for Settings {
             start_delay_secs: 3,
             check_updates: true,
             scale_cursor: true,
+            gpu: String::new(),
         }
     }
 }
