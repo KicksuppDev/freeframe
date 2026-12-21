@@ -69,7 +69,9 @@ captured frame of latency, as with every interpolation-based frame generator.
    on real RTX cards, use its cost output for occlusion weights, and run it
    at full instead of half resolution on fast cards.
 5. **Better frame generation**: occlusion-aware splatting, sub-pixel flow,
-   HUD detection, scene-cut detection, and optionally a small neural refiner.
+   scene-cut detection, smarter HUD masks (still areas are already kept
+   sharp: the interpolation shader shows a pixel as it is where a 3x3
+   neighbourhood is unchanged between the two real frames), and optionally a small neural refiner.
 6. **More scalers**: xBR/Anime4K-style modes,
    per-game profiles, a global hotkey.
 7. **Games that already ship DLSS/FSR2/XeSS**: optional OptiScaler-style

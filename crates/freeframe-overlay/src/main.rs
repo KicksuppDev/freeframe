@@ -119,6 +119,7 @@ struct Gfx {
     picture: (f32, f32, f32, f32),
     cursor: Option<cursor::Mapper>,
     window_id: u64,
+    _confiner: Option<cursor::Confiner>,
 }
 
 struct App {
@@ -199,6 +200,11 @@ impl App {
         let size = window.inner_size();
         let presenter = present::Presenter::new(&gpu, surface, (size.width.max(1), size.height.max(1)), self.settings.vsync)?;
         let window_id = native_window_id(&window);
+        let confiner = if self.settings.confine_cursor {
+            cursor::Confiner::start(self.target.id).map_err(|e| log::warn!("can't keep the mouse in the game window: {e:#}")).ok()
+        } else {
+            None
+        };
         self.gfx = Some(Gfx {
             window,
             gpu,
@@ -209,6 +215,7 @@ impl App {
             picture: (0.0, 0.0, 0.0, 0.0),
             cursor: None,
             window_id,
+            _confiner: confiner,
         });
         Ok(())
     }

@@ -48,6 +48,9 @@ enum Cmd {
         /// Write the motion field instead of the generated frame.
         #[arg(long)]
         debug_flow: bool,
+        /// Turn off keeping still parts (HUD) sharp.
+        #[arg(long)]
+        no_keep_hud: bool,
     },
     /// Make a pair of test frames with known motion from any image.
     Synth {
@@ -115,7 +118,7 @@ fn main() -> Result<()> {
             save(&output, outs, read_rgba(&gpu, p.frame_texture(0, n)))?;
             eprintln!("wrote {output} ({}x{})", outs.0, outs.1);
         }
-        Cmd::Interp { frame_a, frame_b, output, multiplier, scale, quality, debug_flow } => {
+        Cmd::Interp { frame_a, frame_b, output, multiplier, scale, quality, debug_flow, no_keep_hud } => {
             let a = load(&frame_a)?;
             let b = load(&frame_b)?;
             anyhow::ensure!(a.dimensions() == b.dimensions(), "frames must be the same size");
@@ -124,6 +127,7 @@ fn main() -> Result<()> {
                 frame_gen: fg(multiplier.max(2)),
                 flow_quality: match quality { Quality::Performance => FlowQuality::Performance, Quality::Balanced => FlowQuality::Balanced, Quality::Quality => FlowQuality::Quality },
                 debug_flow,
+                keep_hud_sharp: !no_keep_hud,
                 ..Default::default()
             };
             let ins = a.dimensions();
@@ -170,6 +174,15 @@ fn main() -> Result<()> {
                         if px >= 0 && (px as u32) < w {
                             out.put_pixel(px as u32, py as u32, image::Rgba(c));
                         }
+                    }
+                }
+                // A still "HUD" panel in the corner, the same in every frame.
+                for y in 0..(h / 6) {
+                    for x in 0..(w / 4) {
+                        let s = src.get_pixel((x + 7) % src.width(), (y + h / 2) % src.height());
+                        let border = x < 2 || y < 2 || x + 2 >= w / 4 || y + 2 >= h / 6;
+                        let c = if border { image::Rgba([255, 255, 255, 255]) } else { image::Rgba([s[1], s[0], 255 - s[2], 255]) };
+                        out.put_pixel(x + 16, y + 16, c);
                     }
                 }
                 let path = format!("{output_prefix}_{f}.png");

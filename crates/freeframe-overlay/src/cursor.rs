@@ -34,6 +34,131 @@ pub struct Layout {
 #[cfg(target_os = "linux")]
 pub use linux::Mapper;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// Keeps the real mouse pointer inside the game window while the game has
+/// focus, so it can't wander onto other monitors (like Lossless Scaling's
+/// "clip cursor"). Released as soon as another window is focused, and when
+/// this is dropped.
+pub struct Confiner {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Confiner {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Confiner {
+    pub fn start(game: u64) -> anyhow::Result<Confiner> {
+        let stop = Arc::new(AtomicBool::new(false));
+        platform_confine(game, stop.clone())?;
+        Ok(Confiner { stop })
+    }
+}
+
+/// Clamps a point into a rectangle (x, y, w, h). Returns None if it's inside.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn clamp_into(p: (i32, i32), r: (i32, i32, u32, u32)) -> Option<(i32, i32)> {
+    let (x0, y0) = (r.0, r.1);
+    let (x1, y1) = (r.0 + r.2 as i32 - 1, r.1 + r.3 as i32 - 1);
+    if x1 < x0 || y1 < y0 {
+        return None;
+    }
+    let c = (p.0.clamp(x0, x1), p.1.clamp(y0, y1));
+    (c != p).then_some(c)
+}
+
+#[cfg(target_os = "linux")]
+fn platform_confine(game: u64, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::time::{Duration, Instant};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+
+    let (conn, screen) = x11rb::connect(None).context("no X server")?;
+    let root = conn.setup().roots[screen].root;
+    let active_atom = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW")?.reply()?.atom;
+    let game = game as u32;
+    std::thread::Builder::new().name("confine-cursor".into()).spawn(move || {
+        let mut rect: Option<(i32, i32, u32, u32)> = None;
+        let mut checked = Instant::now() - Duration::from_secs(10);
+        let mut focused = false;
+        let mut focus_checked = Instant::now() - Duration::from_secs(10);
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(4));
+            if focus_checked.elapsed() >= Duration::from_millis(100) {
+                focus_checked = Instant::now();
+                focused = conn
+                    .get_property(false, root, active_atom, AtomEnum::WINDOW, 0, 1)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .and_then(|r| r.value32().and_then(|mut v| v.next()))
+                    .map(|w| w == game)
+                    .unwrap_or(false);
+            }
+            if !focused {
+                continue;
+            }
+            if checked.elapsed() >= Duration::from_millis(250) || rect.is_none() {
+                checked = Instant::now();
+                let geo = conn.get_geometry(game).ok().and_then(|c| c.reply().ok());
+                let pos = conn.translate_coordinates(game, root, 0, 0).ok().and_then(|c| c.reply().ok());
+                match (geo, pos) {
+                    (Some(g), Some(p)) => rect = Some((p.dst_x as i32, p.dst_y as i32, g.width as u32, g.height as u32)),
+                    _ => return, // the game window is gone
+                }
+            }
+            let Some(r) = rect else { continue };
+            let Some(q) = conn.query_pointer(root).ok().and_then(|c| c.reply().ok()) else { continue };
+            if let Some((x, y)) = clamp_into((q.root_x as i32, q.root_y as i32), r) {
+                let _ = conn.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, x as i16, y as i16);
+                let _ = conn.flush();
+            }
+        }
+    })?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn platform_confine(game: u64, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, GetForegroundWindow, IsWindow};
+    let game = game as usize;
+    std::thread::Builder::new().name("confine-cursor".into()).spawn(move || unsafe {
+        let hwnd = game as HWND;
+        let mut clipped = false;
+        while !stop.load(Ordering::Relaxed) && IsWindow(hwnd) != 0 {
+            if GetForegroundWindow() == hwnd {
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let mut tl = POINT { x: rc.left, y: rc.top };
+                let mut br = POINT { x: rc.right, y: rc.bottom };
+                ClientToScreen(hwnd, &mut tl);
+                ClientToScreen(hwnd, &mut br);
+                let screen = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+                ClipCursor(&screen);
+                clipped = true;
+            } else if clipped {
+                ClipCursor(std::ptr::null());
+                clipped = false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        ClipCursor(std::ptr::null());
+    })?;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn platform_confine(_game: u64, _stop: Arc<AtomicBool>) -> anyhow::Result<()> {
+    anyhow::bail!("keeping the cursor in the game window isn't available on this system yet")
+}
+
 #[cfg(not(target_os = "linux"))]
 pub struct Mapper;
 
@@ -165,5 +290,19 @@ mod linux {
             let y = py + v * ph - hy as f32 * scale;
             Some(CursorDraw { rect: (x, y, w as f32 * scale, h as f32 * scale), new_image })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_into;
+
+    #[test]
+    fn clamps_points_into_the_game_window() {
+        let r = (100, 50, 1920, 1080);
+        assert_eq!(clamp_into((500, 500), r), None);
+        assert_eq!(clamp_into((50, 500), r), Some((100, 500)));
+        assert_eq!(clamp_into((3000, 2000), r), Some((2019, 1129)));
+        assert_eq!(clamp_into((100, 49), r), Some((100, 50)));
     }
 }

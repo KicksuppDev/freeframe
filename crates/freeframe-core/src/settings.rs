@@ -110,6 +110,11 @@ pub struct Settings {
     /// Estimate motion on the optical flow engine of NVIDIA RTX 30+ cards
     /// (experimental; falls back to the shader version when unavailable).
     pub hardware_flow: bool,
+    /// Keep the mouse inside the game window while the game has focus.
+    pub confine_cursor: bool,
+    /// Show parts of the picture that didn't change (HUD, menus, subtitles)
+    /// as they are in generated frames, instead of moving them with the scene.
+    pub keep_hud_sharp: bool,
 }
 
 impl Default for Settings {
@@ -129,6 +134,8 @@ impl Default for Settings {
             scale_cursor: true,
             gpu: String::new(),
             hardware_flow: false,
+            confine_cursor: true,
+            keep_hud_sharp: true,
         }
     }
 }

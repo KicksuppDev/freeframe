@@ -328,7 +328,8 @@ struct InterpParams {
     t: f32,
     sigma: f32,
     debug: u32,
-    pad: [u32; 3],
+    keep_static: u32,
+    pad: [u32; 2],
 }
 
 const BLOCK: u32 = 4;
@@ -607,7 +608,8 @@ impl Processor {
                     t: i as f32 / multiplier as f32,
                     sigma: 2.0 * (out_size.0 as f32 / sizes[fine].0 as f32),
                     debug: settings.debug_flow as u32,
-                    pad: [0; 3],
+                    keep_static: settings.keep_hud_sharp as u32,
+                    pad: [0; 2],
                 }))
                 .collect();
 

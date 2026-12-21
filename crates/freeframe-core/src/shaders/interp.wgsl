@@ -16,7 +16,7 @@ struct Params {
     t: f32,
     sigma: f32,      // consistency tolerance in output pixels
     debug: u32,      // 1 = visualise the flow instead of interpolating
-    _pad0: u32,
+    keep_static: u32, // 1 = don't move pixels that are the same in both frames (HUD)
     _pad1: u32,
     _pad2: u32,
 };
@@ -74,6 +74,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let s2 = p.sigma * p.sigma;
     let wa = (1.0 - t) / (1.0 + err_a * err_a / s2);
     let wb = t / (1.0 + err_b * err_b / s2);
-    let c = (ca * wa + cb * wb) / max(wa + wb, 1.0e-5);
+    var c = (ca * wa + cb * wb) / max(wa + wb, 1.0e-5);
+
+    // HUD and other still overlays: where a small neighbourhood is identical
+    // in both frames, nothing moved there, so show it as it is instead of
+    // dragging it along with the motion of the scene behind it.
+    if (p.keep_static == 1u) {
+        var diff = 0.0;
+        for (var dy = -1; dy <= 1; dy = dy + 1) {
+            for (var dx = -1; dx <= 1; dx = dx + 1) {
+                let q = pos + vec2<f32>(f32(dx), f32(dy)) * 2.0;
+                let d = abs(sample(frame_a, q) - sample(frame_b, q));
+                diff = max(diff, max(d.r, max(d.g, d.b)));
+            }
+        }
+        let still = 1.0 - smoothstep(2.0 / 255.0, 6.0 / 255.0, diff);
+        c = mix(c, sample(frame_a, pos), still);
+    }
     textureStore(dst, vec2<i32>(gid.xy), vec4<f32>(c, 1.0));
 }

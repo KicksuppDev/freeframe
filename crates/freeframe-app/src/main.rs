@@ -337,6 +337,7 @@ impl eframe::App for App {
                                 ui.selectable_value(&mut self.settings.flow_quality, q, q.label());
                             }
                         });
+                        ui.checkbox(&mut self.settings.keep_hud_sharp, "Keep the HUD and other still parts sharp");
                         ui.checkbox(&mut self.settings.hardware_flow, "Use the NVIDIA optical flow engine (RTX 30 or newer, experimental)");
                         ui.small("Works best when the game runs at a steady frame rate (cap it in the game or with MangoHud). Adds about one game frame of delay.");
                     }
@@ -344,6 +345,7 @@ impl eframe::App for App {
 
                 section(ui, |ui| {
                     ui.strong("Display");
+                    ui.checkbox(&mut self.settings.confine_cursor, "Keep the mouse inside the game window while it's focused");
                     let auto = "Automatic (NVIDIA first)".to_string();
                     let shown = if self.settings.gpu.is_empty() { auto.clone() } else { self.settings.gpu.clone() };
                     egui::ComboBox::from_label("Graphics card").selected_text(shown).show_ui(ui, |ui| {

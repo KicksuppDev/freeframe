@@ -64,6 +64,19 @@ you see. Clicks outside the game window's area are ignored rather than
 landing on your desktop. With upscaling off (frame generation only), the
 picture sits exactly over the game window, so nothing needs remapping.
 
+**Multiple monitors:** with "Keep the mouse inside the game window while it's
+focused" on (the default), the mouse can't leave the game window while the
+game has focus, so it can't drift onto another monitor. Switch away from the
+game (Alt+Tab) and the mouse is free again. On Linux this moves the pointer
+back to the game's edge; on Windows it uses the system's own cursor clip.
+
+**HUD and menus during frame generation:** captured frames don't tell the HUD
+apart from the game, so motion estimation can drag a still health bar or
+subtitle along with the scene behind it. "Keep the HUD and other still parts
+sharp" (on by default) shows anything that is the same in both real frames
+as it is, and only moves what actually moved. HUD pieces that animate or
+fade still go through frame generation as before.
+
 ## NVIDIA cards
 
 NVIDIA is the main target. FreeFrame picks an NVIDIA card automatically when
