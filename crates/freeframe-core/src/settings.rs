@@ -38,17 +38,19 @@ pub enum FrameGenMode {
     X2,
     X3,
     X4,
+    /// As many frames per game frame (up to 4) as fit the screen's refresh rate.
+    Auto,
 }
 
 impl FrameGenMode {
-    pub const ALL: [FrameGenMode; 4] = [Self::Off, Self::X2, Self::X3, Self::X4];
+    pub const ALL: [FrameGenMode; 5] = [Self::Off, Self::X2, Self::X3, Self::X4, Self::Auto];
     /// How many frames are shown for every captured frame.
     pub fn multiplier(self) -> u32 {
         match self {
             Self::Off => 1,
             Self::X2 => 2,
             Self::X3 => 3,
-            Self::X4 => 4,
+            Self::X4 | Self::Auto => 4,
         }
     }
     pub fn label(self) -> &'static str {
@@ -57,6 +59,7 @@ impl FrameGenMode {
             Self::X2 => "2x",
             Self::X3 => "3x",
             Self::X4 => "4x",
+            Self::Auto => "Auto",
         }
     }
 }
@@ -115,6 +118,8 @@ pub struct Settings {
     /// Show parts of the picture that didn't change (HUD, menus, subtitles)
     /// as they are in generated frames, instead of moving them with the scene.
     pub keep_hud_sharp: bool,
+    /// Ctrl+Alt+S starts scaling on the focused game and stops it again.
+    pub hotkey: bool,
 }
 
 impl Default for Settings {
@@ -136,6 +141,7 @@ impl Default for Settings {
             hardware_flow: false,
             confine_cursor: true,
             keep_hud_sharp: true,
+            hotkey: true,
         }
     }
 }

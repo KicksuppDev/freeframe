@@ -123,3 +123,55 @@ fn hardware_flow_setting_falls_back_to_shaders() {
         assert_eq!(n, 2);
     }
 }
+
+fn run(gpu: &freeframe_core::Gpu, p: &mut Processor, frames: &[&Vec<u8>], w: u32) -> u32 {
+    let mut n = 0;
+    for f in frames {
+        p.upload(&gpu.queue, f, w * 4);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        n = p.process(gpu, &mut enc);
+        gpu.queue.submit(Some(enc.finish()));
+    }
+    n
+}
+
+#[test]
+fn no_frames_are_generated_across_a_scene_cut() {
+    let Some(gpu) = gpu() else { return };
+    let (w, h) = (320, 240);
+    let settings = Settings { scaling: ScalingMode::Off, frame_gen: FrameGenMode::X2, ..Default::default() };
+    let mut p = Processor::new(&gpu, &settings, (w, h), (w, h), wgpu::TextureFormat::Rgba8Unorm);
+    let a = pattern(w, h, 0.0);
+    // A different shot: dark, with a bright band.
+    let cut: Vec<u8> = (0..w * h).flat_map(|i| if (i / w) % 60 < 8 { [240u8, 240, 240, 255] } else { [10u8, 12, 20, 255] }).collect();
+    assert_eq!(run(&gpu, &mut p, &[&a, &cut], w), 1, "a cut shows the new frame alone");
+    assert_eq!(p.scene_cuts, 1);
+    // Ordinary motion right after still generates frames.
+    let mut p = Processor::new(&gpu, &settings, (w, h), (w, h), wgpu::TextureFormat::Rgba8Unorm);
+    let b = pattern(w, h, 12.0);
+    assert_eq!(run(&gpu, &mut p, &[&a, &b], w), 2);
+    assert_eq!(p.scene_cuts, 0, "panning is not a cut");
+}
+
+#[test]
+fn auto_mode_changes_frames_per_capture() {
+    let Some(gpu) = gpu() else { return };
+    let (w, h) = (320, 240);
+    let settings = Settings { scaling: ScalingMode::Off, frame_gen: FrameGenMode::Auto, ..Default::default() };
+    let mut p = Processor::new(&gpu, &settings, (w, h), (w, h), wgpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(p.max_per_capture(), 4);
+    let a = pattern(w, h, 0.0);
+    let b = pattern(w, h, 12.0);
+    let truth = pattern(w, h, 6.0);
+    p.set_per_capture(2);
+    assert_eq!(run(&gpu, &mut p, &[&a, &b], w), 2);
+    // Frame 0 of 2 is the halfway point.
+    let mid = read_rgba(&gpu, p.frame_texture(0, 2));
+    let blend: Vec<u8> = a.iter().zip(&b).map(|(x, y)| ((*x as u16 + *y as u16) / 2) as u8).collect();
+    assert!(mae(&mid, &truth, w, h, 24) < mae(&blend, &truth, w, h, 24) * 0.5);
+    p.set_per_capture(3);
+    let c = pattern(w, h, 24.0);
+    assert_eq!(run(&gpu, &mut p, &[&c], w), 3);
+    p.set_per_capture(1);
+    assert_eq!(run(&gpu, &mut p, &[&a], w), 1);
+}

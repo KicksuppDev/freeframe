@@ -287,7 +287,7 @@ fn uniform<T: Pod>(device: &wgpu::Device, v: &T) -> wgpu::Buffer {
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
         contents: bytemuck::bytes_of(v),
-        usage: wgpu::BufferUsages::UNIFORM,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     })
 }
 
@@ -353,7 +353,7 @@ struct HwFlow {
     out_bwd: wgpu::Buffer,
     /// Before the engine runs: luma and packing, per ring slot.
     pre: [Vec<Pass>; 2],
-    /// After it: unpacking and interpolation, per ring slot.
+    /// After it: unpacking the motion vectors, per ring slot.
     post: [Vec<Pass>; 2],
 }
 const K_EASU: usize = 0;
@@ -383,10 +383,74 @@ pub struct Processor {
     upscale_passes: [Vec<Pass>; 2],
     /// Passes that need the previous frame, indexed by ring slot.
     gen_passes: [Vec<Pass>; 2],
+    /// One interpolation pass per in-between frame, indexed by ring slot.
+    interp_passes: [Vec<Pass>; 2],
+    /// The interpolation passes' settings; `t` is rewritten when the number
+    /// of frames per capture changes.
+    interp_u: Vec<wgpu::Buffer>,
     slot: usize,
     have_prev: bool,
     multiplier: u32,
+    /// Frames to show per captured frame (at most `multiplier`).
+    per_capture: u32,
+    /// The `per_capture` that the `t` values were last written for.
+    written_for: u32,
+    /// Summary of the last captured frame, for spotting scene cuts.
+    signature: Option<Signature>,
+    /// How many scene cuts were seen (no frames are generated across them).
+    pub scene_cuts: u64,
     hw: Option<HwFlow>,
+}
+
+/// A cheap summary of a frame: a brightness histogram and a coarse
+/// brightness grid, used to tell a scene cut from ordinary motion.
+#[derive(Clone)]
+struct Signature {
+    hist: [f32; 32],
+    grid: [f32; 16 * 9],
+}
+
+impl Signature {
+    fn of(data: &[u8], bytes_per_row: u32, size: (u32, u32)) -> Signature {
+        let (w, h) = (size.0.max(1) as usize, size.1.max(1) as usize);
+        let bpr = bytes_per_row as usize;
+        let mut hist = [0f32; 32];
+        let mut grid = [0f32; 16 * 9];
+        let mut cells = [0f32; 16 * 9];
+        // About 200x112 samples whatever the size: well under a millisecond.
+        let sx = (w / 200).max(1);
+        let sy = (h / 112).max(1);
+        let mut n = 0f32;
+        for y in (0..h).step_by(sy) {
+            let row = y * bpr;
+            for x in (0..w).step_by(sx) {
+                let i = row + x * 4;
+                let Some(px) = data.get(i..i + 3) else { continue };
+                // (r + 2g + b) / 4 reads the same for RGBA and BGRA.
+                let l = (px[0] as f32 + 2.0 * px[1] as f32 + px[2] as f32) / (4.0 * 255.0);
+                hist[((l * 31.999) as usize).min(31)] += 1.0;
+                let c = (y * 9 / h) * 16 + x * 16 / w;
+                grid[c] += l;
+                cells[c] += 1.0;
+                n += 1.0;
+            }
+        }
+        for v in hist.iter_mut() {
+            *v /= n.max(1.0);
+        }
+        for (g, c) in grid.iter_mut().zip(cells) {
+            *g /= c.max(1.0);
+        }
+        Signature { hist, grid }
+    }
+
+    /// True when `next` looks like a different shot, not the same scene moving:
+    /// both the overall brightness mix and the layout changed a lot.
+    fn is_cut(&self, next: &Signature) -> bool {
+        let hist: f32 = self.hist.iter().zip(next.hist).map(|(a, b)| (a - b).abs()).sum();
+        let grid: f32 = self.grid.iter().zip(next.grid).map(|(a, b)| (a - b).abs()).sum::<f32>() / self.grid.len() as f32;
+        hist > 0.6 && grid > 0.08
+    }
 }
 
 impl Processor {
@@ -529,6 +593,8 @@ impl Processor {
 
         // --- Motion estimation and interpolation ----------------------------
         let mut gen_passes: [Vec<Pass>; 2] = [Vec::new(), Vec::new()];
+        let mut interp_passes: [Vec<Pass>; 2] = [Vec::new(), Vec::new()];
+        let mut interp_u: Vec<wgpu::Buffer> = Vec::new();
         let mut hw: Option<HwFlow> = None;
         if multiplier > 1 {
             let fine = match settings.flow_quality {
@@ -600,7 +666,7 @@ impl Processor {
                 .collect();
             let med_u: Vec<_> = (0..sizes.len()).map(|l| uniform(d, &MedianParams { level: [sizes[l].0 as i32, sizes[l].1 as i32], grid: [grid(l).0 as i32, grid(l).1 as i32] })).collect();
             let gf = grid(fine);
-            let interp_u: Vec<_> = (1..multiplier)
+            interp_u = (1..multiplier)
                 .map(|i| uniform(d, &InterpParams {
                     out_size: [out_size.0 as f32, out_size.1 as f32],
                     level_size: [sizes[fine].0 as f32, sizes[fine].1 as f32],
@@ -631,7 +697,6 @@ impl Processor {
                 let mut pre: [Vec<Pass>; 2] = [Vec::new(), Vec::new()];
                 let mut post: [Vec<Pass>; 2] = [Vec::new(), Vec::new()];
                 for s in 0..2 {
-                    let prev = 1 - s;
                     pre[s].push(Pass {
                         kernel: K_LUMA,
                         bind: kernels[K_LUMA].bind(d, &[input_view.as_binding(), pyr[s][0].as_binding(), luma_u.as_entire_binding()]),
@@ -647,21 +712,6 @@ impl Processor {
                             kernel: K_UNPACK,
                             bind: kernels[K_UNPACK].bind(d, &[src.as_entire_binding(), flows[dir][0].1.as_binding(), unpack_u.as_entire_binding()]),
                             groups: groups(g0.0, g0.1),
-                        });
-                    }
-                    for (i, u) in interp_u.iter().enumerate() {
-                        post[s].push(Pass {
-                            kernel: K_INTERP,
-                            bind: kernels[K_INTERP].bind(d, &[
-                                real_views[prev].as_binding(),
-                                real_views[s].as_binding(),
-                                flows[0][0].1.as_binding(),
-                                flows[1][0].1.as_binding(),
-                                interp_views[i].as_binding(),
-                                u.as_entire_binding(),
-                                wgpu::BindingResource::Sampler(&sampler),
-                            ]),
-                            groups: og,
                         });
                     }
                 }
@@ -710,7 +760,7 @@ impl Processor {
                 }
                 // In-between frames from the upscaled previous and current frames.
                 for (i, u) in interp_u.iter().enumerate() {
-                    v.push(Pass {
+                    interp_passes[s].push(Pass {
                         kernel: K_INTERP,
                         bind: kernels[K_INTERP].bind(d, &[
                             real_views[prev].as_binding(),
@@ -739,9 +789,15 @@ impl Processor {
             interp_views,
             upscale_passes,
             gen_passes,
+            interp_passes,
+            interp_u,
             slot: 1,
             have_prev: false,
             multiplier,
+            per_capture: multiplier,
+            written_for: multiplier,
+            signature: None,
+            scene_cuts: 0,
             hw,
         }
     }
@@ -752,7 +808,16 @@ impl Processor {
     }
 
     /// Upload a tightly or loosely packed 4-bytes-per-pixel frame.
-    pub fn upload(&self, queue: &wgpu::Queue, data: &[u8], bytes_per_row: u32) {
+    /// It also checks for a scene cut: frames are never blended across one.
+    pub fn upload(&mut self, queue: &wgpu::Queue, data: &[u8], bytes_per_row: u32) {
+        if self.multiplier > 1 {
+            let sig = Signature::of(data, bytes_per_row, self.in_size);
+            if self.signature.as_ref().is_some_and(|old| old.is_cut(&sig)) {
+                self.have_prev = false;
+                self.scene_cuts += 1;
+            }
+            self.signature = Some(sig);
+        }
         queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &self.input, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             data,
@@ -767,6 +832,15 @@ impl Processor {
         self.slot = 1 - self.slot;
         let s = self.slot;
         let generate = self.multiplier > 1;
+        let per = self.per_capture;
+        if per != self.written_for {
+            // InterpParams.t sits after three vec2<f32>.
+            for (i, u) in self.interp_u.iter().enumerate().take(per as usize - 1) {
+                gpu.queue.write_buffer(u, 24, bytemuck::bytes_of(&((i + 1) as f32 / per as f32)));
+            }
+            self.written_for = per;
+        }
+        let interps = (per as usize).saturating_sub(1);
         if let Some(hw) = self.hw.as_mut() {
             // Upscale and pack luma, submit, let the optical flow engine run,
             // then unpack and interpolate in the caller's encoder.
@@ -783,9 +857,9 @@ impl Processor {
             };
             #[cfg(not(any(target_os = "linux", windows)))]
             let ok = false;
-            let count = if ok && self.have_prev {
-                run_passes(&self.kernels, encoder, hw.post[s].iter());
-                self.multiplier
+            let count = if ok && self.have_prev && per > 1 {
+                run_passes(&self.kernels, encoder, hw.post[s].iter().chain(self.interp_passes[s][..interps].iter()));
+                per
             } else {
                 1
             };
@@ -797,16 +871,32 @@ impl Processor {
             // The pyramid must be built even for the first frame, so the next
             // frame has something to compare against.
             let gp = &self.gen_passes[s];
-            if self.have_prev {
+            if self.have_prev && per > 1 {
                 passes.extend(gp.iter());
+                passes.extend(self.interp_passes[s][..interps].iter());
             } else {
                 passes.extend(gp.iter().filter(|p| p.kernel == K_LUMA || p.kernel == K_DOWN));
             }
         }
         run_passes(&self.kernels, encoder, passes.into_iter());
-        let count = if generate && self.have_prev { self.multiplier } else { 1 };
+        let count = if generate && self.have_prev && per > 1 { per } else { 1 };
         self.have_prev = true;
         count
+    }
+
+    /// The most frames this processor can show per captured frame.
+    pub fn max_per_capture(&self) -> u32 {
+        self.multiplier
+    }
+
+    /// Show `n` frames per captured frame from now on (clamped to
+    /// 1..=[`Processor::max_per_capture`]); used by the automatic mode.
+    pub fn set_per_capture(&mut self, n: u32) {
+        self.per_capture = n.clamp(1, self.multiplier.max(1));
+    }
+
+    pub fn per_capture(&self) -> u32 {
+        self.per_capture
     }
 
     /// True when motion is estimated on the NVIDIA optical flow engine.

@@ -16,9 +16,13 @@ has not yet been run on a real GPU or on Windows. First target game: BIGFOOT.
 2. Upscales each frame with **NVIDIA Image Scaling (NIS)** (the default, for
    1x to 2x), **AMD FSR 1** (EASU + RCAS sharpening), bilinear, or
    integer/nearest for pixel art.
-3. Estimates motion between frames on the GPU (hierarchical block matching,
-   forward and backward) and synthesises **2x, 3x or 4x** frames with
-   motion-compensated interpolation.
+3. Estimates motion between frames on the GPU (hierarchical block matching
+   with sub-pixel refinement, forward and backward) and synthesises **2x, 3x
+   or 4x** frames with motion-compensated interpolation, or **Auto**, which
+   picks the most that your screen's refresh rate can show (for example 2x
+   for a 60 fps game on a 144 Hz screen) and adjusts as the game's frame rate
+   changes. Still parts like the HUD are kept sharp, and scene cuts and menus
+   that pop up are shown as they are instead of being blended.
 4. Shows the result full screen in a borderless, click-through window on top
    of the game.
 
@@ -49,8 +53,12 @@ NVIDIA and Intel SDKs are also closed binaries under their own licences.
 2. Cap the game's frame rate to a steady value it can hold (for example 40 or
    60), in game or with MangoHud on Linux. Frame generation looks best with
    even frame times.
-3. Open **FreeFrame**, choose FSR 1 and 2x, press **Scale**, then click the
-   game window within 3 seconds. Press **Stop** in FreeFrame to end.
+3. Open **FreeFrame** and pick NIS (or FSR 1) and Auto or 2x. Then either
+   press **Ctrl+Alt+S** while the game has focus, or press **Scale** and
+   click the game window within 3 seconds. Press **Ctrl+Alt+S** again, or
+   **Stop** in FreeFrame, to end. The hotkey works while the FreeFrame app is
+   open, even minimised; on Linux it works in X11/XWayland games, which
+   includes Proton games on KDE Wayland.
 
 Linux note: the overlay is an X11 window so that it can stay above the game
 and let clicks through. Keep the game windowed; KDE puts a *fullscreen* game

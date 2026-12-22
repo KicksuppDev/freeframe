@@ -1,6 +1,6 @@
 # Builds FreeFrame from the source folder this PKGBUILD sits in.
 pkgname=freeframe
-pkgver=0.1.3
+pkgver=0.1.4
 pkgrel=1
 pkgdesc="Free, open source upscaling and frame generation for windowed games"
 arch=('x86_64')

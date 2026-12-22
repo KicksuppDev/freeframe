@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod hotkey;
 mod update;
 
 use eframe::egui;
@@ -17,7 +18,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default().with_inner_size([440.0, 640.0]).with_min_inner_size([380.0, 480.0]).with_title("FreeFrame"),
         ..Default::default()
     };
-    eframe::run_native("FreeFrame", options, Box::new(|_cc| Ok(Box::new(App::new()))))
+    eframe::run_native("FreeFrame", options, Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone())))))
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -32,6 +33,7 @@ struct Status {
     input: (u32, u32),
     output: (u32, u32),
     motion: String,
+    per_capture: u32,
 }
 
 #[derive(Clone)]
@@ -52,6 +54,7 @@ struct App {
     error: Option<String>,
     update: Arc<Mutex<UpdateState>>,
     gpus: Vec<String>,
+    hotkey: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 #[derive(Clone)]
@@ -87,7 +90,7 @@ fn status_path() -> Option<PathBuf> {
 }
 
 impl App {
-    fn new() -> App {
+    fn new(ctx: egui::Context) -> App {
         let settings = Settings::load();
         let mut app = App {
             saved: settings.clone(),
@@ -100,7 +103,11 @@ impl App {
             error: None,
             update: Arc::new(Mutex::new(UpdateState::Idle)),
             gpus: Vec::new(),
+            hotkey: None,
         };
+        if app.settings.hotkey {
+            app.hotkey = Some(hotkey::spawn(ctx));
+        }
         if let Ok(out) = command().arg("--list-gpus").output() {
             app.gpus = String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).filter(|l| !l.is_empty()).collect();
         }
@@ -209,7 +216,24 @@ impl App {
         self.child.is_some()
     }
 
+    /// The hotkey: stop if running, otherwise start on the window that has
+    /// focus right now (the game you pressed it in), with no delay.
+    fn toggle_from_hotkey(&mut self) {
+        if !self.settings.hotkey {
+            return;
+        }
+        if self.running() {
+            self.stop();
+        } else {
+            self.start_with(true);
+        }
+    }
+
     fn start(&mut self) {
+        self.start_with(false);
+    }
+
+    fn start_with(&mut self, now: bool) {
         self.error = None;
         if let Err(e) = self.settings.save() {
             self.error = Some(format!("Couldn't save settings: {e}"));
@@ -222,6 +246,8 @@ impl App {
         let mut c = command();
         if let Some(id) = self.chosen {
             c.arg("--window").arg(id.to_string());
+        } else if now {
+            c.arg("--delay").arg("0");
         }
         match c.spawn() {
             Ok(child) => self.child = Some(child),
@@ -266,6 +292,10 @@ impl Drop for App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let pressed = self.hotkey.as_ref().map(|r| r.try_iter().count() > 0).unwrap_or(false);
+        if pressed {
+            self.toggle_from_hotkey();
+        }
         self.poll_status();
         let running = self.running();
         ui.ctx().request_repaint_after(Duration::from_millis(500));
@@ -298,6 +328,7 @@ impl eframe::App for App {
                         ui.add(egui::Slider::new(&mut self.settings.start_delay_secs, 1..=10).text("seconds to click your game"));
                     }
                     ui.small("Run the game in windowed or borderless windowed mode, at a lower resolution than your screen.");
+                    ui.checkbox(&mut self.settings.hotkey, format!("{} in the game starts and stops scaling (while this app is open)", hotkey::LABEL));
                 });
 
                 section(ui, |ui| {
@@ -331,6 +362,9 @@ impl eframe::App for App {
                             ui.selectable_value(&mut self.settings.frame_gen, m, m.label());
                         }
                     });
+                    if self.settings.frame_gen == FrameGenMode::Auto {
+                        ui.small("Auto shows as many frames per game frame (up to 4x) as your screen's refresh rate allows.");
+                    }
                     if self.settings.frame_gen != FrameGenMode::Off {
                         egui::ComboBox::from_label("Motion quality").selected_text(self.settings.flow_quality.label()).show_ui(ui, |ui| {
                             for q in FlowQuality::ALL {
@@ -394,6 +428,9 @@ impl eframe::App for App {
                     }
                     if !s.motion.is_empty() {
                         ui.label(format!("Motion estimated by: {}", s.motion));
+                    }
+                    if self.settings.frame_gen == FrameGenMode::Auto && s.per_capture > 0 {
+                        ui.label(format!("Auto frame generation: {}x right now", s.per_capture));
                     }
                 }
                 "error" => {

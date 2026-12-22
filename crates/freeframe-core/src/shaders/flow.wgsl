@@ -100,6 +100,20 @@ fn search(@builtin(global_invocation_id) gid: vec3<u32>) {
             best = step_best;
         }
     }
-    textureStore(out_flow, g, vec4<f32>(vec2<f32>(best), sad(center, best), 1.0));
+    // Sub-pixel precision: fit the matching cost on each axis around the best whole-pixel vector. On the coarse levels used for
+    // speed one pixel is 2-8 screen pixels, so this removes visible judder.
+    let c0 = sad(center, best);
+    let cxm = sad(center, best - vec2<i32>(1, 0));
+    let cxp = sad(center, best + vec2<i32>(1, 0));
+    let cym = sad(center, best - vec2<i32>(0, 1));
+    let cyp = sad(center, best + vec2<i32>(0, 1));
+    // The cost is a sum of absolute differences, which is V-shaped around
+    // the true position, so fit a V (equal slopes) rather than a parabola.
+    var sub = vec2<f32>(0.0);
+    let dx = max(cxm, cxp) - c0;
+    let dy = max(cym, cyp) - c0;
+    if (dx > 1.0e-4) { sub.x = clamp(0.5 * (cxm - cxp) / dx, -0.5, 0.5); }
+    if (dy > 1.0e-4) { sub.y = clamp(0.5 * (cym - cyp) / dy, -0.5, 0.5); }
+    textureStore(out_flow, g, vec4<f32>(vec2<f32>(best) + sub, c0, 1.0));
 }
 

@@ -132,6 +132,8 @@ struct App {
     last_capture: Option<Instant>,
     /// Smoothed time between captured frames.
     interval: Duration,
+    /// The screen's refresh rate, for the automatic frame generation mode.
+    refresh_hz: f32,
     stats: status::Stats,
 }
 
@@ -146,6 +148,7 @@ impl App {
             queue: VecDeque::new(),
             last_capture: None,
             interval: Duration::from_millis(33),
+            refresh_hz: 60.0,
             stats: status::Stats::default(),
         }
     }
@@ -165,6 +168,10 @@ impl App {
             .or_else(|| el.available_monitors().next())
             .context("no monitor found")?;
         let (mpos, msize) = (monitor.position(), monitor.size());
+        if let Some(mhz) = monitor.refresh_rate_millihertz() {
+            self.refresh_hz = (mhz as f32 / 1000.0).clamp(24.0, 1000.0);
+        }
+        log::info!("screen refresh rate: {:.1} Hz", self.refresh_hz);
 
         let mut attrs = WindowAttributes::default()
             .with_title("FreeFrame")
@@ -279,6 +286,19 @@ impl App {
             }
         }
         let processor = gfx.processor.as_mut().unwrap();
+        if self.settings.frame_gen == freeframe_core::FrameGenMode::Auto {
+            // As many frames per game frame as the screen can show. The gaps
+            // between the thresholds stop it flipping on small fps changes.
+            let ideal = self.refresh_hz * self.interval.as_secs_f32();
+            let cur = processor.per_capture();
+            let next = auto_per_capture(cur, ideal).min(processor.max_per_capture());
+            if next != cur {
+                log::info!("auto frame generation: {}x ({:.0} fps game, {:.0} Hz screen)", next.min(processor.max_per_capture()), 1.0 / self.interval.as_secs_f32(), self.refresh_hz);
+            }
+            processor.set_per_capture(next);
+        }
+        self.stats.per_capture = processor.per_capture();
+        self.stats.scene_cuts = processor.scene_cuts;
         // Frames still waiting from the previous capture would be overwritten; drop them.
         self.queue.clear();
         processor.upload(&gfx.gpu.queue, &frame.data, frame.stride);
@@ -364,6 +384,36 @@ impl ApplicationHandler for App {
         if let Some(g) = &self.gfx {
             let _ = &g.window;
         }
+    }
+}
+
+/// Frames per game frame for the automatic mode. `ideal` is the screen's
+/// refresh rate divided by the game's frame rate. Never goes above it (that
+/// would make frames wait for the screen), and the gaps between the
+/// thresholds stop it flipping back and forth on small fps changes.
+fn auto_per_capture(cur: u32, ideal: f32) -> u32 {
+    let fit = (ideal + 0.1).floor().max(1.0) as u32;
+    if ideal >= cur as f32 + 0.9 || ideal < cur as f32 - 0.15 {
+        fit
+    } else {
+        cur
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::auto_per_capture as a;
+
+    #[test]
+    fn auto_mode_fits_the_refresh_rate() {
+        assert_eq!(a(4, 144.0 / 60.0), 2, "60 fps on 144 Hz");
+        assert_eq!(a(4, 165.0 / 40.0), 4, "40 fps on 165 Hz");
+        assert_eq!(a(4, 60.0 / 90.0), 1, "game faster than the screen");
+        assert_eq!(a(2, 1.95), 2, "small dips keep the current mode");
+        assert_eq!(a(2, 2.8), 2);
+        assert_eq!(a(2, 2.95), 3);
+        assert_eq!(a(3, 2.9), 3);
+        assert_eq!(a(3, 2.8), 2, "too many frames for the screen");
     }
 }
 

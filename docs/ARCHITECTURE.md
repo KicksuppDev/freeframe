@@ -68,8 +68,9 @@ captured frame of latency, as with every interpolation-based frame generator.
    that makes it subject to an open source licence. Still to do: test and tune
    on real RTX cards, use its cost output for occlusion weights, and run it
    at full instead of half resolution on fast cards.
-5. **Better frame generation**: occlusion-aware splatting, sub-pixel flow,
-   scene-cut detection, smarter HUD masks (still areas are already kept
+5. **Better frame generation**: occlusion-aware splatting, fractional
+   frame pacing in Auto mode (today it picks a whole number of frames per
+   game frame), smarter HUD masks (still areas are already kept
    sharp: the interpolation shader shows a pixel as it is where a 3x3
    neighbourhood is unchanged between the two real frames), and optionally a small neural refiner.
 6. **More scalers**: xBR/Anime4K-style modes,

@@ -16,6 +16,9 @@ pub struct Status {
     pub input: (u32, u32),
     pub output: (u32, u32),
     pub motion: String,
+    /// Frames shown per game frame (1 = no frame generation right now).
+    pub per_capture: u32,
+    pub scene_cuts: u64,
 }
 
 pub fn path() -> Option<std::path::PathBuf> {
@@ -56,6 +59,8 @@ pub struct Stats {
     pub target: String,
     pub input: (u32, u32),
     pub output: (u32, u32),
+    pub per_capture: u32,
+    pub scene_cuts: u64,
     captures: u32,
     outputs: u32,
     since: Option<Instant>,
@@ -87,6 +92,8 @@ impl Stats {
             input: self.input,
             output: self.output,
             motion: self.motion.clone(),
+            per_capture: self.per_capture,
+            scene_cuts: self.scene_cuts,
         };
         write(&s);
         self.captures = 0;
